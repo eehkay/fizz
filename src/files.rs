@@ -1,5 +1,6 @@
 //! Opening and saving attachments: pictures at full size, videos, audio and
 //! any other file, handed to whatever app the desktop uses for that type.
+//! (Playing sound inside Fizz is in `audio.rs`.)
 
 use anyhow::{Context, Result, anyhow};
 use std::path::{Path, PathBuf};
@@ -406,6 +407,12 @@ fn pop_wav() -> Vec<u8> {
         let value = phase.sin() * envelope * 0.42;
         pcm.extend_from_slice(&((value * i16::MAX as f32) as i16).to_le_bytes());
     }
+    wav(&pcm)
+}
+
+/// 16-bit mono samples at 44.1 kHz, as a WAV file.
+pub fn wav(pcm: &[u8]) -> Vec<u8> {
+    const RATE: u32 = 44_100;
     let mut wav = Vec::with_capacity(44 + pcm.len());
     wav.extend_from_slice(b"RIFF");
     wav.extend_from_slice(&(36 + pcm.len() as u32).to_le_bytes());
@@ -419,7 +426,7 @@ fn pop_wav() -> Vec<u8> {
     wav.extend_from_slice(&16u16.to_le_bytes());
     wav.extend_from_slice(b"data");
     wav.extend_from_slice(&(pcm.len() as u32).to_le_bytes());
-    wav.extend_from_slice(&pcm);
+    wav.extend_from_slice(pcm);
     wav
 }
 

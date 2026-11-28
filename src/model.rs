@@ -73,6 +73,33 @@ impl Attachment {
             .is_some_and(|m| m.starts_with("image/"))
     }
 
+    /// Something to listen to. The name is checked too because the type
+    /// is sometimes missing from what the server sends.
+    pub fn is_audio(&self) -> bool {
+        const ENDINGS: [&str; 9] = ["caf", "m4a", "mp3", "amr", "wav", "aac", "ogg", "opus", "flac"];
+        self.is_caf()
+            || self
+                .mime_type
+                .as_deref()
+                .is_some_and(|m| m.starts_with("audio/"))
+            || (self.mime_type.is_none()
+                && self
+                    .transfer_name
+                    .as_deref()
+                    .and_then(|n| n.rsplit_once('.'))
+                    .is_some_and(|(_, end)| ENDINGS.contains(&end.to_lowercase().as_str())))
+    }
+
+    /// Apple's own recording format, which is what Messages records a
+    /// voice message in.
+    fn is_caf(&self) -> bool {
+        self.uti.as_deref() == Some("com.apple.coreaudio-format")
+            || self
+                .transfer_name
+                .as_deref()
+                .is_some_and(|n| n.to_lowercase().ends_with(".caf"))
+    }
+
     /// Link previews and similar plugin payloads are not files a person sent.
     pub fn is_plugin_payload(&self) -> bool {
         self.hide_attachment
@@ -117,6 +144,9 @@ pub struct Message {
     pub associated_message_type: Option<Value>,
     pub associated_message_emoji: Option<String>,
     pub item_type: i64,
+    /// Recorded in Messages and sent as a voice message, rather than a
+    /// sound file someone attached.
+    pub is_audio_message: bool,
     pub group_title: Option<String>,
     pub chats: Vec<ChatRef>,
     /// The message this one is an inline reply to.
@@ -210,6 +240,13 @@ impl Message {
         })
     }
 
+    /// Whether this attachment of the message is a voice message. The
+    /// server says so on the message; live messages can arrive without
+    /// that, so the recording format counts as well.
+    pub fn is_voice(&self, attachment: &Attachment) -> bool {
+        attachment.is_audio() && (self.is_audio_message || attachment.is_caf())
+    }
+
     /// What to show for this message in one line, without the sender.
     pub fn summary(&self) -> String {
         let body = self.body().replace('\n', " ");
@@ -217,6 +254,8 @@ impl Message {
             body
         } else if self.attachments.iter().any(Attachment::is_image) {
             "Photo".into()
+        } else if self.is_audio_message || self.attachments.iter().any(|a| self.is_voice(a)) {
+            "Voice message".into()
         } else if self.item_type != 0 {
             "Conversation updated".into()
         } else {
@@ -457,6 +496,44 @@ mod tests {
         assert_eq!(m.link_title().as_deref(), Some("A page"));
         m.text = Some("no links here".into());
         assert_eq!(m.first_link(), None);
+    }
+
+    #[test]
+    fn tells_a_voice_message_from_a_sound_file() {
+        let sound = |name: &str, mime: Option<&str>| Attachment {
+            transfer_name: Some(name.into()),
+            mime_type: mime.map(str::to_string),
+            ..Attachment::default()
+        };
+        let recording = sound("Audio Message.caf", Some("audio/x-caf"));
+        let song = sound("song.mp3", Some("audio/mpeg"));
+        let untyped = sound("memo.M4A", None);
+        let paper = sound("lease.pdf", Some("application/pdf"));
+        assert!(recording.is_audio() && song.is_audio() && untyped.is_audio());
+        assert!(!paper.is_audio());
+        // A name that only looks like sound does not outrank a stated type.
+        assert!(!sound("notes.wav", Some("text/plain")).is_audio());
+
+        let mut m = Message {
+            attachments: vec![song.clone()],
+            ..Message::default()
+        };
+        assert!(!m.is_voice(&song), "an attached song is a file");
+        assert_eq!(m.summary(), "Attachment");
+        // The server's word for it, which the chat list's copy has even
+        // without the attachments.
+        m.is_audio_message = true;
+        assert!(m.is_voice(&song));
+        m.attachments.clear();
+        assert_eq!(m.summary(), "Voice message");
+        // And without that word, the format Messages records in.
+        let live = Message {
+            attachments: vec![recording.clone()],
+            ..Message::default()
+        };
+        assert!(live.is_voice(&recording));
+        assert_eq!(live.summary(), "Voice message");
+        assert!(!live.is_voice(&paper));
     }
 
     #[test]

@@ -42,7 +42,8 @@ running on a Mac that the user controls; it has no service of its own.
    `fizz check` also reports whether this terminal can show pictures.
    Fizz works best in kitty or Ghostty; in other terminals pictures show as
    coloured blocks. Mention that, but do not install a terminal unasked.
-5. Optional extras, used only if present: `ffmpeg` (video stills),
+5. Optional extras, used only if present: `ffmpeg` (video stills, and
+   playing voice messages and showing their length; `mpv` plays them too),
    `wl-clipboard` (pasting pictures), `notify-send` from libnotify
    (notifications). Offer them; do not install without asking.
 6. Optional launcher entry: copy `contrib/fizz.desktop` to
@@ -75,6 +76,9 @@ update banner. Do this only when the owner asks for a release.
 - **Never send a message to test something.** Sending reaches real people
   from the user's own number. The same goes for starting a conversation or
   sending a file. Only do it when the user asks for that specific send.
+- **Do not play the user's voice messages.** In the demo, the voice
+  message is a few made-up notes, and `--snapshot` shows one playing
+  without making a sound (`--keys "Enter Tab k k k k Enter"`).
 - **Messages are private.** To look at the interface, use the demo, which
   has made-up conversations: `fizz --demo` to run it, or
   `fizz --snapshot 120x36` to print one frame as plain text (useful,
@@ -122,6 +126,9 @@ update banner. Do this only when the owner asks for a release.
   - `live.rs`: live updates (socket.io) plus a catch-up poll
   - `images.rs`, `files.rs`: picture thumbnails and video stills;
     opening, saving, attaching, clipboard, notifications
+  - `audio.rs`: voice messages and other sound: fetching them ahead,
+    their length, and playing one in place with a player that opens no
+    window (`mpv`, `ffplay`, `afplay`)
   - `config.rs`: server details and the settings file
   - `setup.rs`: `fizz setup`, which asks for the server details (password
     shown as dots), tests them and saves them

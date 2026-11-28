@@ -11,8 +11,9 @@ use ratatui_image::sliced::{SignedPosition, SlicedImage};
 use unicode_width::UnicodeWidthStr;
 
 use crate::app::{App, Convo, Focus};
+use crate::audio::{self, AudioState};
 use crate::images::ImageState;
-use crate::model::{Chat, Message, Service, TAPBACKS};
+use crate::model::{Attachment, Chat, Message, Service, TAPBACKS};
 use crate::theme::Theme;
 
 const NARROW: u16 = 76;
@@ -95,6 +96,33 @@ fn file_size(bytes: u64) -> String {
         1_000_000..1_000_000_000 => format!("{:.1} MB", bytes as f64 / 1e6),
         _ => format!("{:.1} GB", bytes as f64 / 1e9),
     }
+}
+
+/// The row for a voice message or other sound: what Enter will do to it,
+/// what it is, and how long it runs, or how far in it is while it plays.
+fn sound_label(app: &App, message: &Message, attachment: &Attachment, room: usize) -> String {
+    let name = if message.is_voice(attachment) {
+        "Voice message".to_string()
+    } else {
+        truncate(attachment.name(), room.saturating_sub(18))
+    };
+    // To the nearest second, and never "0:00" for something that plays.
+    let whole = |length: std::time::Duration| {
+        audio::clock(std::time::Duration::from_secs_f64(length.as_secs_f64().round().max(1.0)))
+    };
+    if let Some(playing) = app.playing.as_ref().filter(|p| p.guid == attachment.guid) {
+        let at = audio::clock(playing.elapsed());
+        return match playing.clip.length {
+            Some(length) => format!("■ {name}  {at} / {}", whole(length)),
+            None => format!("■ {name}  {at}"),
+        };
+    }
+    let detail = match app.audio.get(&attachment.guid) {
+        Some(AudioState::Ready(clip)) if clip.length.is_some() => clip.length.map(whole),
+        // Not measured (or not fetched): its size is what is known.
+        _ => attachment.total_bytes.map(file_size),
+    };
+    format!("▶ {name}  {}", detail.unwrap_or_default()).trim_end().to_string()
 }
 
 fn preview(message: &Message) -> String {
@@ -1045,6 +1073,7 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
         &[
             ("↑ ↓  or  j k", "Move between messages, pictures and files"),
             ("Enter", "Open the picture, video or file, or the link in a message"),
+            ("Enter", "On a voice message: play it here. Enter or Esc stops it; o opens it in another app"),
             ("s", "Save the picture or file to Downloads"),
             ("c", "Copy the message's text (y works too)"),
             ("C", "Copy just the one-time code in the message (capital C)"),
@@ -2087,6 +2116,7 @@ fn build_items(app: &App, chat: &Chat, convo: &Convo, w: u16) -> Vec<Item> {
             }
             let label = match (attachment.is_image(), state) {
                 (true, Some(ImageState::Loading)) | (true, None) => "◌ Loading photo…".to_string(),
+                _ if attachment.is_audio() => sound_label(app, message, attachment, bubble_max),
                 _ => {
                     let icon = match attachment.mime_type.as_deref().unwrap_or("") {
                         m if m.starts_with("image/") => "▨",
@@ -2274,6 +2304,10 @@ fn draw_status(frame: &mut Frame, app: &App, area: Rect) {
         &[("⏎", "try again"), ("x", "discard"), ("esc", "back")]
     } else if app.focus == Focus::Browse && app.selected_text().is_some() {
         &[("↑↓", "select"), ("R", "reply"), ("r", "react"), ("c", "copy"), ("e", "edit"), ("u", "unsend"), ("?", "help")]
+    } else if app.focus == Focus::Browse && app.selected_playing() {
+        &[("⏎", "stop"), ("↑↓", "select"), ("s", "save"), ("R", "reply"), ("r", "react"), ("?", "help")]
+    } else if app.focus == Focus::Browse && app.selected_audio() {
+        &[("↑↓", "select"), ("⏎", "play"), ("o", "open"), ("s", "save"), ("R", "reply"), ("r", "react"), ("?", "help")]
     } else if app.focus == Focus::Browse {
         &[("↑↓", "select"), ("⏎", "open"), ("s", "save"), ("R", "reply"), ("r", "react"), ("?", "help")]
     } else if !app.emoji_matches().is_empty() {
@@ -2326,6 +2360,40 @@ mod tests {
         let mut convo = Convo::default();
         convo.messages = messages;
         service_lead(Some(&convo), &Chat::default(), "Lee")
+    }
+
+    #[test]
+    fn a_voice_message_row_says_what_enter_does_and_how_long_it_is() {
+        use crate::audio::{Clip, Playing};
+        use std::time::Duration;
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = App::new(None, tx, ratatui_image::picker::Picker::halfblocks());
+        let voice = Attachment {
+            guid: "v".into(),
+            transfer_name: Some("Audio Message.caf".into()),
+            total_bytes: Some(41_200),
+            ..Attachment::default()
+        };
+        let song = Attachment {
+            guid: "s".into(),
+            mime_type: Some("audio/mpeg".into()),
+            transfer_name: Some("song.mp3".into()),
+            total_bytes: Some(4_100_000),
+            ..Attachment::default()
+        };
+        let message = Message::default();
+        // Not measured yet: its size is what is known.
+        assert_eq!(sound_label(&app, &message, &voice, 60), "▶ Voice message  41 KB");
+        assert_eq!(sound_label(&app, &message, &song, 60), "▶ song.mp3  4.1 MB");
+        let clip = Clip {
+            path: "/nowhere/voice.mp3".into(),
+            length: Some(Duration::from_secs_f64(12.6)),
+        };
+        app.audio.insert("v".into(), AudioState::Ready(clip.clone()));
+        assert_eq!(sound_label(&app, &message, &voice, 60), "▶ Voice message  0:13");
+        app.playing = Playing::start("v", clip, true);
+        assert_eq!(sound_label(&app, &message, &voice, 60), "■ Voice message  0:00 / 0:13");
+        assert_eq!(sound_label(&app, &message, &song, 60), "▶ song.mp3  4.1 MB", "only the one playing");
     }
 
     #[test]

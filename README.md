@@ -22,6 +22,7 @@ conversations.
 - Conversations, contact names, tapbacks, group chats, replies, link titles
 - Photos shown inline as real pixels, GIFs that play, and a still frame
   for videos
+- Voice messages that play in place, without another window
 - Start new conversations, send text, files and pictures, insert emoji
 - Open or save any attachment, copy message text, open links
 - Search every conversation and contact by name, and messages by their words
@@ -142,7 +143,8 @@ Fizz works best in kitty or Ghostty; see
 
 - `fizz config` opens the settings: notifications, colours, clock, picture
   sizes and more. See [Settings](#settings).
-- Install `ffmpeg` for video stills, `wl-clipboard` to paste pictures with
+- Install `ffmpeg` for video stills and playing voice messages (`mpv`
+  plays them too), `wl-clipboard` to paste pictures with
   Ctrl+V, and `notify-send` (libnotify) for notifications. Fizz works
   without them and uses each one if it is there.
 - On Omarchy, put Fizz in the bar with `fizz widget install`, and bind a
@@ -344,6 +346,7 @@ The essentials:
 |              | `Esc`                       | Back to the chat list        |
 | Selecting    | `↑` `↓`                     | Move between messages, pictures, files |
 |              | `Enter`                     | Open the picture, video, file, or the link in a message |
+|              | `Enter`                     | On a voice message: play it in place. `Enter` or `Esc` stops it; `o` opens it in another app |
 |              | `s`                         | Save to `~/Downloads`        |
 |              | `c`                         | Copy the message's text (`y` works too) |
 |              | `C`                         | Copy just the one-time code in it (capital C) |
@@ -357,7 +360,8 @@ The essentials:
 |              | `Ctrl+C`                    | Quit                         |
 
 The mouse works too: click a conversation to open it, wheel to scroll, click
-a picture or file to open it, click a message to select it.
+a picture or file to open it, click a voice message to play it, click a
+message to select it.
 
 ## Search
 
@@ -450,10 +454,30 @@ Pictures show inline, and GIFs play in place in kitty and Ghostty (the
 first frame elsewhere). They play while the Fizz window is focused, up to
 six at a time in a conversation; `animate_gifs = false` under `[media]`
 shows stills instead. Videos up to 40 MB show a still frame (needs
-`ffmpeg`); larger ones, voice messages and other files show as a named row.
+`ffmpeg`); larger ones and other files show as a named row.
 Opening one hands it to whatever app your desktop uses for that type (via
 `xdg-open`, or `open` on macOS). HEIC pictures arrive already converted to
 JPEG, so any viewer can show them.
+
+### Voice messages
+
+A voice message shows as a row with its length, `▶ Voice message  0:12`.
+Select it and press Enter, or click it, and it plays right there: no other
+window opens, and the row counts along (`■ Voice message  0:04 / 0:12`).
+Enter again, or Esc, stops it. One plays at a time, and it stops if you
+open another conversation. Sound files people attach (an MP3, say) play the
+same way, under their own names.
+
+- Playing needs `mpv` or `ffplay` (part of `ffmpeg`) installed; on macOS
+  the built-in `afplay` does. With none of them, Enter opens the voice
+  message in your desktop's own player instead, as `o` always does.
+- The length comes from `ffprobe`, also part of `ffmpeg`. Without it the
+  row shows the size instead, and still plays.
+- Voice messages are fetched as the conversation opens, so they start at
+  once. They are kept with the other downloaded files, within the same
+  limit (`fizz storage`).
+- Fizz plays voice messages; it does not record or send them, and it does
+  not show the transcript an iPhone does.
 
 ### Which terminals show pictures
 

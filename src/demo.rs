@@ -98,6 +98,22 @@ impl Builder {
         self
     }
 
+    /// A voice message, as Messages records one.
+    fn voice(&mut self, ago: i64, from: Option<&str>) -> &mut Self {
+        let mut m = self.base(ago, from);
+        m.is_audio_message = true;
+        m.attachments = vec![Attachment {
+            guid: format!("demo-voice-{}", m.guid),
+            mime_type: Some("audio/x-caf".into()),
+            transfer_name: Some("Audio Message.caf".into()),
+            total_bytes: Some(41_200),
+            uti: Some("com.apple.coreaudio-format".into()),
+            ..Attachment::default()
+        }];
+        self.messages.push(m);
+        self
+    }
+
     /// An inline reply to the message `back` places before the latest.
     fn reply(&mut self, ago: i64, from: Option<&str>, back: usize, text: &str) -> &mut Self {
         let origin = self.messages[self.messages.len() - 1 - back].guid.clone();
@@ -167,6 +183,7 @@ pub fn data() -> (
             "Also, do we need permits for the upper loop or only if we go past the lake? \
              I looked at the site but couldn't tell.",
         )
+        .voice(42 * MINUTE, Some(maya))
         .say(40 * MINUTE, Some(maya), "Only past the lake. We're fine.")
         .say(38 * MINUTE, Some(maya), "Bring water though, there's nothing up there")
         .link(

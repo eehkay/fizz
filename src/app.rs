@@ -14,6 +14,7 @@ use tokio::sync::Semaphore;
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::api::Api;
+use crate::audio::{self, AudioState, Clip, Playing};
 use crate::emoji;
 use crate::files::{self, Then};
 use crate::images::{self, ImageState};
@@ -130,6 +131,11 @@ pub enum AppEvent {
     Image {
         guid: String,
         result: Result<images::Loaded, String>,
+    },
+    /// A voice message or other sound is on disk and measured (or is not).
+    Audio {
+        guid: String,
+        result: Result<Clip, String>,
     },
     Theme(Theme),
     /// The answer to "is there already a chat with this person?".
@@ -474,6 +480,16 @@ pub struct App {
     /// Where each attachment was drawn, for mouse clicks.
     pub hits: Vec<(Rect, String)>,
     downloading: HashSet<String>,
+    /// Voice messages and other sounds seen this run, by attachment: where
+    /// each is on disk and how long it runs.
+    pub audio: HashMap<String, AudioState>,
+    /// The one playing, if one is.
+    pub playing: Option<Playing>,
+    /// One asked for before it had arrived, to play as soon as it does.
+    play_when_ready: Option<String>,
+    /// Go through the motions of playing without making a sound: for the
+    /// snapshot and the tests.
+    pub silent: bool,
     pub input: Input,
     drafts: HashMap<String, String>,
     /// Which row of the emoji popup is highlighted, and whether Esc hid it.
@@ -639,6 +655,10 @@ impl App {
             reveal: false,
             hits: Vec::new(),
             downloading: HashSet::new(),
+            audio: HashMap::new(),
+            playing: None,
+            play_when_ready: None,
+            silent: cfg!(test),
             input: Input::default(),
             drafts: HashMap::new(),
             emoji_index: 0,
@@ -1690,6 +1710,10 @@ impl App {
             // Pictures are kept only for the conversation on screen.
             self.images.clear();
             self.gif_budget = PLAYING_GIFS;
+            // Nor does a voice message play on with its row out of sight.
+            self.stop_playing();
+            // One that could not be fetched gets another go on coming back.
+            self.audio.retain(|_, state| !matches!(state, AudioState::Failed));
         }
         self.mark_seen(guid);
         self.recent_opens.retain(|g| g != guid);
@@ -2023,6 +2047,7 @@ impl App {
         if self.headless {
             return;
         }
+        self.request_audio();
         let Some(convo) = self.open.as_ref().and_then(|g| self.convos.get(g)) else {
             return;
         };
@@ -2079,6 +2104,161 @@ impl App {
                 None => {
                     let picture = crate::demo::picture(&guid, box_px);
                     self.set_image(guid, Ok(images::Loaded::Still(picture)));
+                }
+            }
+        }
+    }
+
+    /// Fetch the open conversation's voice messages ahead of being asked,
+    /// as pictures are: they are small, and it means one plays the moment
+    /// it is chosen and its row can say how long it is.
+    fn request_audio(&mut self) {
+        let Some(convo) = self.open.as_ref().and_then(|g| self.convos.get(g)) else {
+            return;
+        };
+        let wanted: Vec<Attachment> = convo
+            .messages
+            .iter()
+            .filter(|m| !m.pending)
+            .flat_map(|m| &m.attachments)
+            .filter(|a| !a.is_plugin_payload() && a.is_audio())
+            .filter(|a| a.total_bytes.is_some_and(|bytes| bytes <= audio::AHEAD_LIMIT))
+            .filter(|a| !self.audio.contains_key(&a.guid))
+            .cloned()
+            .collect();
+        for attachment in wanted.into_iter().rev() {
+            let guid = attachment.guid.clone();
+            match self.api.clone() {
+                Some(api) => {
+                    self.audio.insert(guid, AudioState::Loading);
+                    audio::fetch(api, attachment, false, self.image_limit.clone(), self.tx.clone());
+                }
+                None => {
+                    self.audio.insert(guid, AudioState::Ready(audio::demo_clip()));
+                }
+            }
+        }
+    }
+
+    /// Whether the selection is something to listen to.
+    pub fn selected_audio(&self) -> bool {
+        let Some(selected) = self.selected.as_deref() else {
+            return false;
+        };
+        self.attachments()
+            .into_iter()
+            .any(|a| a.guid == selected && a.is_audio())
+    }
+
+    /// Whether the selection is the sound that is playing.
+    pub fn selected_playing(&self) -> bool {
+        self.playing.is_some() && self.playing.as_ref().map(|p| &p.guid) == self.selected.as_ref()
+    }
+
+    /// Enter or a click on a sound: play it here, or stop it if it is the
+    /// one playing. Only one plays at a time.
+    fn toggle_play(&mut self, guid: &str) {
+        let was_this = self.playing.as_ref().is_some_and(|p| p.guid == guid)
+            || self.play_when_ready.as_deref() == Some(guid);
+        self.stop_playing();
+        if was_this {
+            return;
+        }
+        let Some(attachment) = self
+            .attachments()
+            .into_iter()
+            .find(|a| a.guid == guid)
+            .cloned()
+        else {
+            return;
+        };
+        // The files cache is trimmed as it fills, so a clip fetched earlier
+        // may have gone. The demo's is made when it is first played.
+        let here = |clip: &Clip| self.api.is_none() || clip.path.is_file();
+        match self.audio.get(guid) {
+            Some(AudioState::Ready(clip)) if here(clip) => {
+                let clip = clip.clone();
+                self.start_playing(guid, clip);
+            }
+            Some(AudioState::Loading) => {
+                self.play_when_ready = Some(guid.to_string());
+                self.set_status(format!("Getting {}…", attachment.name()));
+            }
+            _ => match (self.local_file_of(guid), self.api.clone()) {
+                // One of ours, still here as the file it was sent from.
+                (Some(path), _) => self.start_playing(guid, Clip { path, length: None }),
+                (None, Some(api)) => {
+                    self.audio.insert(guid.to_string(), AudioState::Loading);
+                    self.play_when_ready = Some(guid.to_string());
+                    self.set_status(format!("Getting {}…", attachment.name()));
+                    audio::fetch(api, attachment, true, self.image_limit.clone(), self.tx.clone());
+                }
+                (None, None) => {
+                    self.set_status("Playing this needs a real server (this is the demo)".into())
+                }
+            },
+        }
+    }
+
+    /// The file on this machine that an attachment of ours was sent from,
+    /// while the message still remembers it.
+    fn local_file_of(&self, guid: &str) -> Option<PathBuf> {
+        let convo = self.open.as_ref().and_then(|g| self.convos.get(g))?;
+        convo
+            .messages
+            .iter()
+            .find(|m| m.attachments.iter().any(|a| a.guid == guid))
+            .and_then(|m| m.local_file.clone())
+            .filter(|path| path.is_file())
+    }
+
+    fn start_playing(&mut self, guid: &str, clip: Clip) {
+        if !self.silent
+            && clip.path == audio::demo_clip().path
+            && let Err(e) = audio::write_demo(&clip)
+        {
+            return self.set_status(format!("Couldn't make the demo's voice message: {e}"));
+        }
+        match Playing::start(guid, clip.clone(), self.silent) {
+            Some(playing) => {
+                self.playing = Some(playing);
+                self.status = None;
+            }
+            // Nothing here plays sound without a window: hand it to the
+            // desktop, as before.
+            None => self.open_instead(&clip),
+        }
+    }
+
+    /// Give a sound to the desktop's own app, when Fizz cannot play it.
+    fn open_instead(&mut self, clip: &Clip) {
+        match files::open(&clip.path) {
+            Ok(()) => self.set_status(
+                "Opened it in another app (install mpv or ffmpeg to play it here)".into(),
+            ),
+            Err(e) => self.set_status(format!("Couldn't play it: {e:#}")),
+        }
+    }
+
+    /// Stop whatever is playing, and forget one that was to play on arrival.
+    fn stop_playing(&mut self) {
+        self.playing = None;
+        self.play_when_ready = None;
+    }
+
+    /// Notice a sound reaching its end, or its player giving up.
+    fn check_playing(&mut self) {
+        let Some(playing) = &mut self.playing else {
+            return;
+        };
+        match playing.progress() {
+            audio::Progress::Playing => {}
+            audio::Progress::Finished => self.playing = None,
+            audio::Progress::Failed => {
+                if !playing.try_another() {
+                    let clip = playing.clip.clone();
+                    self.playing = None;
+                    self.open_instead(&clip);
                 }
             }
         }
@@ -2405,6 +2585,7 @@ impl App {
             self.open = None;
             self.images.clear();
             self.gif_budget = PLAYING_GIFS;
+            self.stop_playing();
             self.input.clear();
             self.focus = Focus::List;
         }
@@ -3571,6 +3752,26 @@ impl App {
                     }
                 }
             }
+            AppEvent::Audio { guid, result } => {
+                let asked = self.play_when_ready.as_deref() == Some(guid.as_str());
+                if asked {
+                    self.play_when_ready = None;
+                }
+                match result {
+                    Ok(clip) => {
+                        self.audio.insert(guid.clone(), AudioState::Ready(clip.clone()));
+                        if asked {
+                            self.start_playing(&guid, clip);
+                        }
+                    }
+                    Err(e) => {
+                        self.audio.insert(guid, AudioState::Failed);
+                        if asked {
+                            self.set_status(format!("Couldn't get it: {e}"));
+                        }
+                    }
+                }
+            }
             AppEvent::Status(text) => self.set_status(text),
             AppEvent::Resolved { address, chat } => match chat {
                 Some(mut chat) => {
@@ -3815,6 +4016,10 @@ impl App {
         if let Some(frame) = gif {
             return frame.clamp(Duration::from_millis(40), Duration::from_millis(250));
         }
+        if self.playing.is_some() {
+            // Often enough for the counter on its row, and to notice the end.
+            return Duration::from_millis(200);
+        }
         if self.splash() || self.opening() {
             Duration::from_millis(110)
         } else if typing {
@@ -3917,6 +4122,7 @@ impl App {
 
     pub fn on_tick(&mut self) {
         self.frame = self.frame.wrapping_add(1);
+        self.check_playing();
         if self.last_saved.elapsed() > Duration::from_secs(90) {
             self.remember();
         }
@@ -4218,6 +4424,14 @@ impl App {
                 {
                     self.discard_failed()
                 }
+                // A sound plays here; `o` still hands it to another app.
+                KeyCode::Enter if self.selected_audio() => {
+                    let guid = self.selected.clone().unwrap_or_default();
+                    self.toggle_play(&guid);
+                }
+                KeyCode::Esc if self.playing.is_some() || self.play_when_ready.is_some() => {
+                    self.stop_playing()
+                }
                 KeyCode::Enter | KeyCode::Char('o') => self.open_selected(),
                 KeyCode::Char('s') => self.save_selected(),
                 KeyCode::Char('y') | KeyCode::Char('c') => self.copy_selected(),
@@ -4419,7 +4633,9 @@ impl App {
                     let is_text = guid.starts_with("text:");
                     self.selected = Some(guid.clone());
                     self.focus = Focus::Browse;
-                    if !is_text {
+                    if self.selected_audio() {
+                        self.toggle_play(&guid);
+                    } else if !is_text {
                         self.act_on(&guid, Then::Open);
                     }
                 } else if self.open.is_some() {
@@ -4773,6 +4989,114 @@ mod tests {
         assert!(convo.loaded && !convo.loading);
         assert_eq!(shown(&app), ["a", "b"]);
         assert!(convo.retry_after.is_some(), "and it is not asked for again at once");
+    }
+
+    // ----- voice messages --------------------------------------------------
+
+    fn hit(app: &mut App, code: KeyCode) {
+        app.on_terminal(Event::Key(KeyEvent::new(code, KeyModifiers::NONE)));
+    }
+
+    /// The demo's voice message, selected.
+    fn select_voice_message(app: &mut App) -> String {
+        let guid = app
+            .attachments()
+            .into_iter()
+            .find(|a| a.is_audio())
+            .map(|a| a.guid.clone())
+            .expect("the demo's first conversation has a voice message");
+        app.selected = Some(guid.clone());
+        app.focus = Focus::Browse;
+        guid
+    }
+
+    #[test]
+    fn a_voice_message_is_ready_to_play_when_its_conversation_opens() {
+        let app = demo();
+        let voice = app.attachments().into_iter().find(|a| a.is_audio()).unwrap();
+        let Some(AudioState::Ready(clip)) = app.audio.get(&voice.guid) else {
+            panic!("it was not made ready");
+        };
+        assert_eq!(clip.length, Some(audio::DEMO_LENGTH));
+    }
+
+    #[test]
+    fn enter_plays_a_voice_message_and_enter_again_stops_it() {
+        let mut app = demo();
+        let guid = select_voice_message(&mut app);
+        assert!(app.selected_audio() && !app.selected_playing());
+        hit(&mut app, KeyCode::Enter);
+        assert_eq!(app.playing.as_ref().map(|p| p.guid.as_str()), Some(guid.as_str()));
+        assert!(app.selected_playing());
+        assert!(app.downloading.is_empty(), "it was not handed to another app");
+        assert!(app.tick_rate() <= Duration::from_millis(250), "the counter keeps moving");
+        hit(&mut app, KeyCode::Enter);
+        assert!(app.playing.is_none());
+        assert!(app.focus == Focus::Browse);
+    }
+
+    #[test]
+    fn esc_stops_what_is_playing_before_it_leaves_the_selection() {
+        let mut app = demo();
+        select_voice_message(&mut app);
+        hit(&mut app, KeyCode::Enter);
+        hit(&mut app, KeyCode::Esc);
+        assert!(app.playing.is_none());
+        assert!(app.focus == Focus::Browse, "the first Esc only stops it");
+        hit(&mut app, KeyCode::Esc);
+        assert!(app.focus == Focus::Compose);
+    }
+
+    #[test]
+    fn a_voice_message_stops_when_its_conversation_is_left() {
+        let mut app = demo();
+        select_voice_message(&mut app);
+        hit(&mut app, KeyCode::Enter);
+        assert!(app.playing.is_some());
+        let other = app.chats[1].guid.clone();
+        app.open_chat(&other);
+        assert!(app.playing.is_none());
+    }
+
+    #[test]
+    fn a_voice_message_that_reaches_its_end_is_no_longer_playing() {
+        let mut app = demo();
+        let guid = select_voice_message(&mut app);
+        let short = Clip {
+            path: PathBuf::from("/nowhere/voice.mp3"),
+            length: Some(Duration::from_millis(20)),
+        };
+        app.audio.insert(guid, AudioState::Ready(short));
+        hit(&mut app, KeyCode::Enter);
+        assert!(app.playing.is_some());
+        std::thread::sleep(Duration::from_millis(30));
+        app.on_tick();
+        assert!(app.playing.is_none());
+    }
+
+    #[test]
+    fn one_asked_for_before_it_arrives_plays_when_it_does() {
+        let mut app = demo();
+        let guid = select_voice_message(&mut app);
+        app.audio.insert(guid.clone(), AudioState::Loading);
+        hit(&mut app, KeyCode::Enter);
+        assert!(app.playing.is_none(), "there is nothing to play yet");
+        app.on_event(AppEvent::Audio {
+            guid: guid.clone(),
+            result: Ok(audio::demo_clip()),
+        });
+        assert_eq!(app.playing.as_ref().map(|p| p.guid.as_str()), Some(guid.as_str()));
+
+        // Asked for, then thought better of: it arrives and stays quiet.
+        app.stop_playing();
+        app.audio.insert(guid.clone(), AudioState::Loading);
+        hit(&mut app, KeyCode::Enter);
+        hit(&mut app, KeyCode::Esc);
+        app.on_event(AppEvent::Audio {
+            guid,
+            result: Ok(audio::demo_clip()),
+        });
+        assert!(app.playing.is_none());
     }
 
     // ----- from the review -------------------------------------------------

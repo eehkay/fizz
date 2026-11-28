@@ -2,6 +2,7 @@
 
 mod api;
 mod app;
+mod audio;
 mod bridge;
 mod codes;
 mod config;
@@ -537,6 +538,8 @@ fn snapshot(size: Option<&str>) -> Result<()> {
     let (tx, _rx) = unbounded_channel();
     let mut app = App::new(None, tx, Picker::halfblocks());
     app.load_demo();
+    // A frame of text has no use for sound: playing shows, silently.
+    app.silent = true;
     app.splash_until = std::env::args()
         .any(|a| a == "--splash")
         .then(|| std::time::Instant::now() + Duration::from_secs(3600));

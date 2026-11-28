@@ -190,6 +190,8 @@ fn row(app: &App, message: &Message, reactions: Vec<String>) -> Row {
                         "Photo".to_string()
                     } else if a.is_video() {
                         "Video".to_string()
+                    } else if message.is_voice(a) {
+                        "Voice message".to_string()
                     } else {
                         a.name().to_string()
                     }
