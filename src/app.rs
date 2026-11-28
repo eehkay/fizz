@@ -820,6 +820,29 @@ impl App {
         changed
     }
 
+    /// Take in folders another running Fizz has changed since ours were
+    /// read.
+    pub fn reload_filed(&mut self) {
+        let Some(conn) = &self.store else { return };
+        let theirs = crate::store::filed(conn);
+        if theirs != self.filed {
+            self.filed = theirs;
+            self.rebuild_folders();
+        }
+    }
+
+    /// Put a conversation in a folder, or with `None` take it out, without
+    /// the chooser.
+    pub fn file_into(&mut self, chat: &str, folder: Option<&str>) {
+        match folder {
+            Some(name) => self.file(chat, FilingChoice::New(name.to_string())),
+            None => {
+                let current = self.folder_of(chat).unwrap_or_default().to_string();
+                self.file(chat, FilingChoice::Out(current))
+            }
+        }
+    }
+
     /// Stop showing any conversation, so what arrives next counts as unread.
     pub fn close_chat(&mut self) {
         self.open = None;

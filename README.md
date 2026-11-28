@@ -405,8 +405,8 @@ Good to know:
   shows it in its folder.
 - New messages in a folder notify as usual.
 - Folders are Fizz's own, kept in its database on this computer. Messages
-  on your phone and Mac still lists those conversations separately, and
-  the bar widget lists them all too.
+  on your phone and Mac still lists those conversations separately. The
+  bar widget shows the same folders.
 
 ### Searching message text
 
@@ -586,6 +586,8 @@ install again without `--demo` switches it to your own messages.
 - Click the icon for the panel; right-click opens Fizz itself.
 - Click a conversation (or Up/Down and Enter) to open it. That marks it
   read, as opening it in Fizz does.
+- Folders show as one row, as in Fizz. Click one (or Enter, or Right) to
+  see what is in it; Esc or Left goes back out.
 - Type and press Enter to reply. Esc goes back to the list, and again to
   close the panel.
 - A message that did not go is marked; click it to try again.

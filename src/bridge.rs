@@ -8,13 +8,26 @@
 //! Out, one line per change:
 //!
 //! ```json
-//! {"v":1,"demo":false,"online":true,"loading":false,"error":null,"unread":2,
+//! {"v":2,"demo":false,"online":true,"loading":false,"error":null,"unread":2,
 //!  "chats":[{"id":"…","title":"Maya","group":false,"unread":true,
-//!            "time":1790000000000,"preview":"See you at 6","from_me":false}],
+//!            "time":1790000000000,"preview":"See you at 6","from_me":false,
+//!            "folder":null}],
 //!  "open":{"id":"…","title":"Maya","group":false,"loading":false,"error":null,
 //!          "messages":[{"id":"…","from_me":false,"sender":"Maya","text":"…",
 //!                       "time":1790000000000,"pending":false,"failed":null,
 //!                       "note":false,"attachments":[],"reactions":[]}]}}
+//! ```
+//!
+//! `chats` is the chat list as Fizz shows it: conversations in no folder,
+//! and one row for each folder, newest first. A folder's row has an id
+//! beginning `folder:` (never one to open or send to) and a `folder` with
+//! how many conversations are in it, how many of those are unread, and the
+//! newest of them as `chats` rows of their own (with `folder` null):
+//!
+//! ```json
+//! {"id":"folder:Codes","title":"Codes","group":false,"unread":true,
+//!  "time":…,"preview":"…","from_me":false,
+//!  "folder":{"count":4,"unread":1,"chats":[{"id":"…","title":"32665",…}]}}
 //! ```
 //!
 //! In, one line per request:
@@ -38,12 +51,12 @@ use std::time::Duration;
 use tokio::sync::mpsc::unbounded_channel;
 
 use crate::api::Api;
-use crate::app::App;
+use crate::app::{App, FOLDER};
 use crate::config::Config;
 use crate::model::{Chat, Message};
 
 /// Bumped when a field changes meaning, so a widget can tell.
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 /// How many conversations and how much of the open one are sent.
 const CHATS: usize = 12;
 const MESSAGES: usize = 30;
@@ -70,6 +83,17 @@ struct ChatRow {
     time: i64,
     preview: String,
     from_me: bool,
+    /// What is in it, when the row stands for a folder.
+    folder: Option<Folder>,
+}
+
+#[derive(Serialize)]
+struct Folder {
+    /// Conversations in it, and how many of them are unread.
+    count: usize,
+    unread: usize,
+    /// The newest of them.
+    chats: Vec<ChatRow>,
 }
 
 #[derive(Serialize)]
@@ -110,6 +134,14 @@ enum Request {
 
 fn chat_row(app: &App, chat: &Chat) -> ChatRow {
     let last = chat.last_message.as_ref();
+    let folder = chat.guid.strip_prefix(FOLDER).map(|name| {
+        let members: Vec<&Chat> = app.folder_members(name).collect();
+        Folder {
+            count: members.len(),
+            unread: members.iter().filter(|c| app.is_unread(c)).count(),
+            chats: members.iter().take(CHATS).map(|c| chat_row(app, c)).collect(),
+        }
+    });
     ChatRow {
         id: chat.guid.clone(),
         title: app.chat_title(chat),
@@ -118,6 +150,7 @@ fn chat_row(app: &App, chat: &Chat) -> ChatRow {
         time: chat.last_activity(),
         preview: last.map(Message::summary).unwrap_or_default(),
         from_me: last.is_some_and(|m| m.is_from_me),
+        folder,
     }
 }
 
@@ -201,9 +234,10 @@ fn state(app: &App, demo: bool) -> State {
         loading: app.chats_loading && app.chats.is_empty(),
         error: app.chats_error.clone(),
         unread: app.chats.iter().filter(|c| app.is_unread(c)).count(),
+        // Headless, the list is never inside a folder: this is the main one.
         chats: app
-            .chats
-            .iter()
+            .visible()
+            .into_iter()
             .filter(|c| !c.is_draft())
             .take(CHATS)
             .map(|c| chat_row(app, c))
@@ -238,6 +272,12 @@ fn handle(app: &mut App, line: &str) {
     }
 }
 
+/// The demo conversations the bridge's demo keeps in a folder: the code
+/// sender and the oldest.
+fn demo_folder(app: &App) -> Vec<String> {
+    app.chats.iter().skip(3).take(2).map(|c| c.guid.clone()).collect()
+}
+
 /// `config` is `None` for the demo, which talks to no server.
 pub async fn run(config: Option<Config>) -> Result<()> {
     let demo = config.is_none();
@@ -252,6 +292,11 @@ pub async fn run(config: Option<Config>) -> Result<()> {
         _ => {
             app.load_demo();
             app.start_headless();
+            // A folder, so the widget's demo has one to show. Only the
+            // bridge's: the full app's demo starts with none.
+            for chat in demo_folder(&app) {
+                app.file_into(&chat, Some("Later"));
+            }
         }
     }
 
@@ -298,6 +343,8 @@ pub async fn run(config: Option<Config>) -> Result<()> {
             }
             _ = marks.tick(), if !demo => {
                 app.reload_seen();
+                // And folders changed in the full app.
+                app.reload_filed();
                 // And what was read on the phone, so the count comes down.
                 app.check_read_elsewhere();
             }
@@ -377,6 +424,40 @@ mod tests {
             handle(&mut app, request);
         }
         assert_eq!(serde_json::to_string(&state(&app, true)).unwrap(), before);
+    }
+
+    #[test]
+    fn folders_are_one_row_holding_their_conversations() {
+        let mut app = demo();
+        let before = state(&app, true);
+        let (sam, dana) = (before.chats[2].id.clone(), before.chats[4].id.clone());
+        assert!(before.chats[2].unread, "Sam is the demo's unread conversation");
+        app.file_into(&sam, Some("Work"));
+        app.file_into(&dana, Some("Work"));
+
+        let after = state(&app, true);
+        assert!(after.chats.iter().all(|c| c.id != sam && c.id != dana));
+        let row = after.chats.iter().find(|c| c.id == "folder:Work").expect("a row for the folder");
+        assert_eq!(row.title, "Work");
+        assert!(row.unread);
+        let folder = row.folder.as_ref().unwrap();
+        assert_eq!((folder.count, folder.unread), (2, 1));
+        let inside: Vec<&str> = folder.chats.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(inside, [sam.as_str(), dana.as_str()]);
+        assert!(folder.chats.iter().all(|c| c.folder.is_none()));
+        assert_eq!(after.unread, before.unread, "the count is of conversations");
+        assert!(after.chats.iter().filter(|c| c.id != row.id).all(|c| c.folder.is_none()));
+
+        // A folder's row is not a conversation; what is in it is.
+        handle(&mut app, r#"{"cmd":"open","chat":"folder:Work"}"#);
+        handle(&mut app, r#"{"cmd":"send","chat":"folder:Work","text":"hello"}"#);
+        assert!(state(&app, true).open.is_none());
+        handle(&mut app, &format!(r#"{{"cmd":"open","chat":"{sam}"}}"#));
+        let read = state(&app, true);
+        assert_eq!(read.open.unwrap().id, sam);
+        let row = read.chats.iter().find(|c| c.id == "folder:Work").unwrap();
+        assert!(!row.unread);
+        assert_eq!(row.folder.as_ref().unwrap().unread, 0);
     }
 
     #[test]

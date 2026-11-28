@@ -44,8 +44,22 @@ Panel {
   property string view: "list"
   property string chatId: ""
   property int cursor: -1
+  // The folder whose conversations the list is showing, by its row's id.
+  // Once it empties it has no row, and the list is the main one again.
+  property string folderId: ""
+  readonly property var folder: {
+    if (folderId === "") return null
+    for (var i = 0; i < chats.length; i++) if (chats[i].id === folderId && chats[i].folder) return chats[i]
+    return null
+  }
+  // What the list shows: the main list, or what is in the open folder.
+  readonly property var rows: folder ? (folder.folder.chats || []) : chats
   readonly property var chat: {
-    for (var i = 0; i < chats.length; i++) if (chats[i].id === chatId) return chats[i]
+    for (var i = 0; i < chats.length; i++) {
+      if (chats[i].id === chatId) return chats[i]
+      var inside = chats[i].folder ? chats[i].folder.chats || [] : []
+      for (var j = 0; j < inside.length; j++) if (inside[j].id === chatId) return inside[j]
+    }
     return null
   }
   // The service is shared between monitors, so only believe the open
@@ -71,18 +85,55 @@ Panel {
 
   function showList() {
     if (service && view === "chat") service.closeChat()
+    var from = chatId
     view = "list"
     chatId = ""
+    // Back onto the conversation just left, when it is still listed here.
+    cursor = -1
+    for (var i = 0; i < rows.length; i++) if (rows[i].id === from) cursor = i
     Qt.callLater(function() { if (panel.loadedContent) panel.loadedContent.forceActiveFocus() })
   }
 
+  // A row: a folder's opens the folder, anything else the conversation.
+  function choose(row) {
+    if (!row) return
+    if (row.folder) {
+      folderId = row.id
+      cursor = rows.length > 0 ? 0 : -1
+    } else {
+      showChat(row.id)
+    }
+  }
+
+  // Out of the folder, back onto its row in the main list.
+  function leaveFolder() {
+    var from = folderId
+    folderId = ""
+    cursor = -1
+    for (var i = 0; i < chats.length; i++) if (chats[i].id === from) cursor = i
+  }
+
+  // Esc: out of the conversation, then out of the folder, then closed.
+  function back() {
+    if (view === "chat") showList()
+    else if (folder) leaveFolder()
+    else close()
+  }
+
   function moveCursor(dy) {
-    if (view !== "list" || chats.length === 0) return
-    cursor = Math.max(0, Math.min(chats.length - 1, cursor + dy))
+    if (view !== "list" || rows.length === 0) return
+    cursor = Math.max(0, Math.min(rows.length - 1, cursor + dy))
   }
 
   function activate() {
-    if (view === "list" && cursor >= 0 && cursor < chats.length) showChat(chats[cursor].id)
+    if (view === "list" && cursor >= 0 && cursor < rows.length) choose(rows[cursor])
+  }
+
+  function folderSummary(row) {
+    var f = row.folder || {}
+    var count = Number(f.count) || 0
+    var unread = Number(f.unread) || 0
+    return count + (count === 1 ? " conversation" : " conversations") + (unread > 0 ? " · " + unread + " unread" : "")
   }
 
   function sendReply() {
@@ -145,6 +196,7 @@ Panel {
       cursor = -1
       view = "list"
       chatId = ""
+      folderId = ""
       Qt.callLater(function() { if (panel.loadedContent) panel.loadedContent.forceActiveFocus() })
     } else {
       // Nothing is on screen any more, so nothing new should count as read.
@@ -191,9 +243,13 @@ Panel {
       implicitHeight: column.implicitHeight
       // While a reply is being typed, every key is the field's.
       blocked: reply.activeFocus
-      onMoveRequested: function(dx, dy) { if (dy !== 0) root.moveCursor(dy) }
+      onMoveRequested: function(dx, dy) {
+        if (dy !== 0) root.moveCursor(dy)
+        else if (dx < 0 && root.view === "list" && root.folder) root.leaveFolder()
+        else if (dx > 0 && root.view === "list" && root.rows[root.cursor] && root.rows[root.cursor].folder) root.activate()
+      }
       onActivateRequested: root.activate()
-      onCloseRequested: root.view === "chat" ? root.showList() : root.close()
+      onCloseRequested: root.back()
       onTabRequested: function(direction) { root.switchPanel(direction) }
       onTextKey: function(t) {
         if (root.view === "chat" && (t === "r" || t === "i")) reply.forceActiveFocus()
@@ -213,13 +269,13 @@ Panel {
           spacing: Style.spacing.sm
 
           Button {
-            visible: root.view === "chat"
+            visible: root.view === "chat" || root.folder !== null
             iconText: "󰅁"
-            tooltipText: "Back to conversations (Esc)"
-            onClicked: root.showList()
+            tooltipText: root.view === "chat" ? "Back (Esc)" : "Back to conversations (Esc)"
+            onClicked: root.back()
           }
           Text {
-            visible: root.view === "list"
+            visible: root.view === "list" && root.folder === null
             textFormat: Text.PlainText
             text: "󰍡"
             color: root.unread > 0 ? root.accent : root.ink
@@ -229,7 +285,7 @@ Panel {
           Text {
             Layout.fillWidth: true
             textFormat: Text.PlainText
-            text: root.view === "chat" ? root.chatTitle : "Messages"
+            text: root.view === "chat" ? root.chatTitle : (root.folder ? root.folder.title : "Messages")
             color: root.ink
             font.family: Style.font.family
             font.pixelSize: Style.font.title
@@ -264,7 +320,7 @@ Panel {
         // ---------- The conversations ----------
         Text {
           Layout.fillWidth: true
-          visible: root.view === "list" && root.chats.length === 0 && root.trouble === ""
+          visible: root.view === "list" && root.rows.length === 0 && root.trouble === ""
           textFormat: Text.PlainText
           text: root.st && root.st.loading ? "Loading…" : "No conversations yet"
           color: root.ink
@@ -275,16 +331,17 @@ Panel {
 
         ColumnLayout {
           Layout.fillWidth: true
-          visible: root.view === "list" && root.chats.length > 0
+          visible: root.view === "list" && root.rows.length > 0
           spacing: Style.spacing.xxs
 
           Repeater {
-            model: root.view === "list" ? root.chats : []
+            model: root.view === "list" ? root.rows : []
             delegate: Item {
               id: chatRow
               required property var modelData
               required property int index
               readonly property bool current: root.cursor === index
+              readonly property bool isFolder: !!modelData.folder
               Layout.fillWidth: true
               implicitHeight: rowBody.implicitHeight + Style.space(10)
 
@@ -317,6 +374,15 @@ Panel {
                     Layout.fillWidth: true
                     spacing: Style.spacing.sm
                     Text {
+                      visible: chatRow.isFolder
+                      textFormat: Text.PlainText
+                      text: "󰉋"
+                      color: chatRow.modelData.unread ? root.accent : root.ink
+                      opacity: chatRow.modelData.unread ? 1 : 0.7
+                      font.family: Style.font.family
+                      font.pixelSize: Style.font.body
+                    }
+                    Text {
                       Layout.fillWidth: true
                       textFormat: Text.PlainText
                       text: chatRow.modelData.title || ""
@@ -338,7 +404,8 @@ Panel {
                   Text {
                     Layout.fillWidth: true
                     textFormat: Text.PlainText
-                    text: (chatRow.modelData.from_me ? "You: " : "") + (chatRow.modelData.preview || "")
+                    text: chatRow.isFolder ? root.folderSummary(chatRow.modelData)
+                      : (chatRow.modelData.from_me ? "You: " : "") + (chatRow.modelData.preview || "")
                     color: root.ink
                     opacity: chatRow.modelData.unread ? 0.9 : 0.6
                     font.family: Style.font.family
@@ -353,7 +420,7 @@ Panel {
                 anchors.fill: parent
                 hoverEnabled: true
                 cursorShape: Qt.PointingHandCursor
-                onClicked: root.showChat(chatRow.modelData.id)
+                onClicked: root.choose(chatRow.modelData)
               }
             }
           }
@@ -502,7 +569,7 @@ Panel {
           foreground: root.ink
           placeholderText: root.chatTitle !== "" ? "Reply to " + root.chatTitle : "Reply"
           onAccepted: root.sendReply()
-          Keys.onEscapePressed: root.showList()
+          Keys.onEscapePressed: root.back()
         }
 
         // ---------- Footer ----------
@@ -514,7 +581,8 @@ Panel {
           Text {
             Layout.fillWidth: true
             textFormat: Text.PlainText
-            text: root.view === "chat" ? "Enter sends · Esc goes back" : "New conversations start in Fizz"
+            text: root.view === "chat" ? "Enter sends · Esc goes back"
+              : (root.folder ? "Esc goes back to all conversations" : "New conversations start in Fizz")
             color: root.ink
             opacity: 0.5
             font.family: Style.font.family
