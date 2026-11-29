@@ -552,8 +552,11 @@ reference. `c` copies the whole message; capital `C` copies just the piece:
 It picks out one-time codes, links (including a bare `example.com/page`),
 email addresses, phone numbers, numbers of four digits or more (an order,
 an account, a gate code) and references that mix letters and digits
-(`LR-20418`, `WELCOME20`, a tracking number). Prices, percentages, times,
-dates and years are left out. Everything is copied as it was written.
+(`LR-20418`, `WELCOME20`, a tracking number). A word with no digits in it
+is picked out when the message says what it is: "your code is: SPRINGVIP",
+"use code SAVE", "wifi password: sunflower", "Confirmation: KXJPLM".
+Prices, percentages, times, dates and years are left out. Everything is
+copied as it was written.
 
 ## When a message fails to send
 

@@ -1624,7 +1624,7 @@ fn draw_convo(frame: &mut Frame, app: &mut App, area: Rect) {
     // The pieces of the selected message that can be copied, one to a row.
     if let Some((pieces, chosen)) = &app.copying {
         let widest = pieces.iter().map(|p| width(&p.text)).max().unwrap_or(0);
-        let w = ((widest + 15) as u16).clamp(24, area.width.saturating_sub(2).max(24));
+        let w = ((widest + 17) as u16).clamp(24, area.width.saturating_sub(2).max(24));
         let h = pieces.len() as u16 + 2;
         let popup = Rect::new(
             input_area.x + 1,
@@ -1651,7 +1651,7 @@ fn draw_convo(frame: &mut Frame, app: &mut App, area: Rect) {
                 };
                 // Number, kind, then the piece itself; padded so the
                 // highlight is a solid bar.
-                let lead = format!(" {}  {:<6}  ", i + 1, piece.kind.label());
+                let lead = format!(" {}  {:<8}  ", i + 1, piece.kind.label());
                 let room = usize::from(rows.width).saturating_sub(width(&lead) + 1);
                 let text = truncate(&piece.text, room);
                 let fill = room.saturating_sub(width(&text)) + 1;

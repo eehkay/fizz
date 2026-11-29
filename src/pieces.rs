@@ -1,6 +1,7 @@
 //! The pieces of a message worth copying on their own: a one-time code, a
 //! link, an email address, a phone number, an order or account number, a
-//! booking reference.
+//! booking reference, and a word the message itself announces ("your code
+//! is: SPRINGVIP", "password: sunflower").
 //!
 //! Unlike [`crate::codes`], which speaks up unasked and so leans towards
 //! saying nothing, this is only consulted when someone asks what can be
@@ -14,6 +15,7 @@ pub enum Kind {
     Link,
     Email,
     Phone,
+    Password,
     Number,
     /// Letters and digits together: a booking reference, a coupon, a
     /// tracking number, a Wi-Fi password.
@@ -27,6 +29,7 @@ impl Kind {
             Kind::Link => "Link",
             Kind::Email => "Email",
             Kind::Phone => "Phone",
+            Kind::Password => "Password",
             Kind::Number => "Number",
             Kind::Reference => "Ref",
         }
@@ -50,6 +53,31 @@ const ENDINGS: [&str; 22] = [
     "tv", "ly", "gg", "xyz", "shop", "store", "tech", "page",
 ];
 
+/// Words that announce a code. What follows has to look like one:
+/// capitals or digits, so "the code is in your email" offers nothing.
+const CODE_WORDS: [&str; 7] = ["code", "coupon", "promo", "promocode", "voucher", "discount", "pin"];
+
+/// Words that announce a password, which can be any word at all.
+const PASSWORD_WORDS: [&str; 5] = ["password", "passcode", "passphrase", "pw", "pwd"];
+
+/// Words that announce a name to type in somewhere, again any word, but
+/// only when set off with a colon: "Username: akellogg".
+const NAME_WORDS: [&str; 6] = ["username", "login", "ssid", "network", "wifi", "wi-fi"];
+
+/// Words that announce a reference, which has to look like one.
+const REFERENCE_WORDS: [&str; 13] = [
+    "confirmation", "reference", "ref", "tracking", "booking", "reservation", "order", "account",
+    "id", "locator", "ticket", "invoice", "policy",
+];
+
+/// What can follow "the password is" without being the password.
+const NOT_A_PASSWORD: [&str; 30] = [
+    "wrong", "incorrect", "correct", "right", "invalid", "expired", "required", "needed",
+    "changed", "different", "same", "working", "broken", "there", "here", "below", "above",
+    "attached", "coming", "ready", "reset", "updated", "saved", "mine", "yours", "gone",
+    "missing", "unknown", "blank", "long",
+];
+
 /// Everything in a message that could be wanted by itself, in the order
 /// it appears, with a one-time code (if it reads like one carries one)
 /// first.
@@ -59,7 +87,17 @@ pub fn find(text: &str) -> Vec<Piece> {
     if let Some(code) = &code {
         pieces.push(Piece { kind: Kind::Code, text: code.clone() });
     }
-    let words: Vec<&str> = text.split_whitespace().collect();
+    // Every word, and whether it is the last on its line.
+    let mut words: Vec<&str> = Vec::new();
+    let mut ends: Vec<bool> = Vec::new();
+    for line in text.lines() {
+        let before = words.len();
+        words.extend(line.split_whitespace());
+        ends.resize(words.len(), false);
+        if words.len() > before {
+            ends[words.len() - 1] = true;
+        }
+    }
     let mut i = 0;
     while i < words.len() {
         let word = trim(words[i]);
@@ -67,6 +105,8 @@ pub fn find(text: &str) -> Vec<Piece> {
             pieces.push(Piece { kind: Kind::Link, text: link });
         } else if let Some(email) = email(word) {
             pieces.push(Piece { kind: Kind::Email, text: email });
+        } else if let Some(piece) = announced(&words[..i], words[i], ends[i]) {
+            pieces.push(piece);
         } else if let Some((phone, used)) = phone(&words[i..]) {
             pieces.push(Piece { kind: Kind::Phone, text: phone });
             i += used;
@@ -80,8 +120,8 @@ pub fn find(text: &str) -> Vec<Piece> {
     // second thing to copy, and nor is anything said twice.
     let digits = |s: &str| s.chars().filter(char::is_ascii_digit).collect::<String>();
     let mut kept: Vec<Piece> = Vec::new();
-    for piece in pieces {
-        let is_the_code = piece.kind != Kind::Code
+    for (at, piece) in pieces.into_iter().enumerate() {
+        let is_the_code = at > 0
             && piece.kind != Kind::Phone
             && code.as_deref().is_some_and(|c| digits(&piece.text) == c);
         if !is_the_code && !kept.iter().any(|k| k.text == piece.text) {
@@ -96,6 +136,70 @@ pub fn find(text: &str) -> Vec<Piece> {
 fn trim(word: &str) -> &str {
     word.trim_start_matches(['(', '<', '[', '"', '\'', '“', '‘'])
         .trim_end_matches(['.', ',', ')', '>', ']', '!', '?', ';', ':', '"', '\'', '”', '’'])
+}
+
+/// A word the message announces as something to use: "Your code is:
+/// SPRINGVIP", "use code SAVE at checkout", "wifi password: sunflower",
+/// "Confirmation: KXJPLM". `before` is every word ahead of it, and `ends`
+/// says whether it is the last word on its line.
+fn announced(before: &[&str], raw: &str, ends: bool) -> Option<Piece> {
+    let clean = |w: &str| w.trim_start_matches(['(', '<', '[', '"', '\'', '*']).to_lowercase();
+    let set_off = |w: &str| w.ends_with([':', '=']);
+    let prev = clean(before.last()?);
+    // "code SAVE", "code: SAVE", "code is SAVE", "code is: SAVE".
+    let (label, colon, linked) = if matches!(prev.as_str(), "is" | "is:" | ":" | "=" | "-" | "–") {
+        let earlier = clean(before.get(before.len().checked_sub(2)?)?);
+        let colon = set_off(&prev) || set_off(&earlier) || prev != "is";
+        (earlier, colon, true)
+    } else {
+        let colon = set_off(&prev);
+        (prev, colon, false)
+    };
+    let label = label.trim_end_matches([':', '=', '*']);
+    let (kind, any_word) = if CODE_WORDS.contains(&label) {
+        (Kind::Code, false)
+    } else if PASSWORD_WORDS.contains(&label) {
+        (Kind::Password, true)
+    } else if NAME_WORDS.contains(&label) {
+        (Kind::Reference, true)
+    } else if REFERENCE_WORDS.contains(&label) {
+        (Kind::Reference, false)
+    } else {
+        return None;
+    };
+
+    let word = trim(raw.trim_start_matches('*')).trim_end_matches('*');
+    let count = word.chars().count();
+    let digit = word.chars().any(|c| c.is_ascii_digit());
+    let small = word.chars().any(char::is_lowercase);
+    // Capitals or digits, the way codes and references are written.
+    let shaped = count >= 4
+        && word.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        && word.chars().any(|c| c.is_ascii_alphanumeric())
+        && (digit || !small);
+    let takes = if colon {
+        // Set off with a colon, the next word is the thing itself.
+        shaped || (any_word && count >= 3)
+    } else if linked {
+        // "the password is sunflower", but not "is on the fridge" or
+        // "is wrong": a plain word has to end the sentence.
+        let closes = ends || raw.ends_with(['.', '!', '?']);
+        shaped
+            // A password may hold anything; a digit says it is one.
+            || (kind == Kind::Password && digit && count >= 4)
+            || (kind == Kind::Password
+                && count >= 4
+                && closes
+                && word.chars().all(char::is_alphanumeric)
+                && !NOT_A_PASSWORD.contains(&word.to_lowercase().as_str()))
+    } else {
+        // Straight after the word: "use code SAVE", "password hunter2".
+        // Only for codes and passwords, and a password needs a digit, or
+        // "password reset" would be one.
+        let code = matches!(label, "code" | "coupon" | "promo" | "promocode" | "voucher");
+        (shaped && code) || (kind == Kind::Password && digit && count >= 4)
+    };
+    takes.then(|| Piece { kind, text: word.to_string() })
 }
 
 /// A web address, as written: `https://…`, `www.…`, or a bare
@@ -326,6 +430,34 @@ mod tests {
     }
 
     #[test]
+    fn picks_out_what_a_message_announces() {
+        // No digits anywhere in the code, and it sits on a line of its own.
+        assert_eq!(
+            found(
+                "Shop: Welcome! Your exclusive 25% off Black Friday code is:\n\nSPRINGVIP\n\n\
+                 Click here to apply it and shop now: https://example.org/HnSpbN\n\nText STOP to opt-out"
+            ),
+            vec![
+                (Kind::Code, "SPRINGVIP".into()),
+                (Kind::Link, "https://example.org/HnSpbN".into())
+            ]
+        );
+        for (text, kind, piece) in [
+            ("Use code SAVE at checkout", Kind::Code, "SAVE"),
+            ("USE CODE BFCM FOR A FREE CASE", Kind::Code, "BFCM"),
+            ("Promo code: welcome10.", Kind::Code, "welcome10"),
+            ("Your coupon is FALLSALE!", Kind::Code, "FALLSALE"),
+            ("wifi password: sunflower", Kind::Password, "sunflower"),
+            ("The password is sunflower.", Kind::Password, "sunflower"),
+            ("guest wifi password is Tr0ub4dor&3", Kind::Password, "Tr0ub4dor&3"),
+            ("Username: akellogg", Kind::Reference, "akellogg"),
+            ("Confirmation: KXJPLM", Kind::Reference, "KXJPLM"),
+        ] {
+            assert_eq!(found(text), one(kind, piece), "{text}");
+        }
+    }
+
+    #[test]
     fn several_pieces_keep_their_order() {
         assert_eq!(
             found("Agent is leasing@example.com or 702-555-0142, reference LR-20418. Portal: example.com/lease"),
@@ -353,6 +485,15 @@ mod tests {
             "ok.so what now",
             "The iPhone15 is fine",
             "Page 4 is the only change.",
+            "The gate code hasn't changed, see you soon",
+            "The code is in your email",
+            "Your code will expire soon",
+            "The password is wrong",
+            "the password is on the fridge",
+            "Password reset requested",
+            "What's the wifi password?",
+            "I'll order pizza, the network is down",
+            "My pin fell off the map",
             "",
         ] {
             assert_eq!(found(text), vec![], "{text}");

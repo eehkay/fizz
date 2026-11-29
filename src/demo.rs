@@ -235,6 +235,12 @@ pub fn data() -> (
 
     let mut b = Builder::new("demo;-;code");
     b.say(
+        30 * HOUR,
+        Some("32665"),
+        "Trailhead: Welcome! Your 25% off code is:\n\nTRAILVIP\n\n\
+         Apply it and shop now: https://example.org/shop\n\nText STOP to opt-out",
+    )
+    .say(
         6 * HOUR,
         Some("32665"),
         "482913 is your Trailhead verification code. It expires in 10 minutes.",
