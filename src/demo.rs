@@ -210,6 +210,11 @@ pub fn data() -> (
 
     let mut b = Builder::new("demo;-;sam");
     b.say(30 * HOUR, None, "Did the contract come through?")
+        .say(
+            29 * HOUR,
+            Some(sam),
+            "Not yet. Chase the agent: leasing@example.com or 702-555-0142, reference LR-20418",
+        )
         .file(5 * HOUR, Some(sam), "Lease-Renewal-2026.pdf", 482_113)
         .say(5 * HOUR - MINUTE, Some(sam), "Just sent it. Page 4 is the only change.");
     b.messages.last_mut().unwrap().date_read = None;

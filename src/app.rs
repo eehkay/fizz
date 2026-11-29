@@ -20,6 +20,7 @@ use crate::files::{self, Then};
 use crate::images::{self, ImageState};
 use crate::input::Input;
 use crate::metrics::{self, Usage};
+use crate::pieces::Piece;
 use crate::model::{
     Attachment, Chat, Contact, Message, Reaction, ServerInfo, TAPBACKS, normalize_address,
     sendable_address,
@@ -473,6 +474,9 @@ pub struct App {
     pub editing: Option<(String, usize, String)>,
     /// The tapback picker, and which of the six is highlighted.
     pub reacting: Option<usize>,
+    /// The list of pieces that can be copied out of the selected message
+    /// (capital C), and which one is highlighted.
+    pub copying: Option<(Vec<Piece>, usize)>,
     /// The attachment highlighted while browsing.
     pub selected: Option<String>,
     /// Ask the next draw to scroll the highlighted attachment into view.
@@ -651,6 +655,7 @@ impl App {
             unsending: None,
             editing: None,
             reacting: None,
+            copying: None,
             selected: None,
             reveal: false,
             hits: Vec::new(),
@@ -1678,6 +1683,7 @@ impl App {
         }
         self.replying = None;
         self.reacting = None;
+        self.copying = None;
         self.unsending = None;
     }
 
@@ -3023,17 +3029,51 @@ impl App {
         }
     }
 
-    /// Capital C on a selected message: copy just the code in it.
-    fn copy_selected_code(&mut self) {
-        let code = self
+    /// Capital C on a selected message: copy one piece of it (a code, a
+    /// link, an email address, a phone number, a reference). A message
+    /// with one such piece has it copied at once; with several, a list
+    /// opens to choose from.
+    fn copy_selected_piece(&mut self) {
+        let mut pieces = self
             .selected_message()
-            .and_then(|(m, _)| crate::codes::find(&m.body()));
-        match code {
-            Some(code) => match files::copy_text(&code) {
-                Ok(()) => self.set_status(format!("Copied {code}")),
-                Err(e) => self.set_status(format!("Couldn't copy: {e:#}")),
-            },
-            None => self.set_status("No code in this message (c copies its text)".into()),
+            .map(|(m, _)| crate::pieces::find(&m.body()))
+            .unwrap_or_default();
+        match pieces.len() {
+            0 => self.set_status("Nothing to pick out of this message (c copies its text)".into()),
+            1 => self.copy_piece(pieces.remove(0)),
+            _ => self.copying = Some((pieces, 0)),
+        }
+    }
+
+    fn copy_piece(&mut self, piece: Piece) {
+        self.copying = None;
+        match files::copy_text(&piece.text) {
+            Ok(()) => self.set_status(format!("Copied {}", piece.text)),
+            Err(e) => self.set_status(format!("Couldn't copy: {e:#}")),
+        }
+    }
+
+    /// A key while the list of pieces is open.
+    fn on_copying_key(&mut self, key: KeyEvent) {
+        let Some((pieces, chosen)) = self.copying.as_mut() else { return };
+        let last = pieces.len().saturating_sub(1);
+        match key.code {
+            KeyCode::Up | KeyCode::Char('k') => *chosen = chosen.checked_sub(1).unwrap_or(last),
+            KeyCode::Down | KeyCode::Char('j') | KeyCode::Tab => {
+                *chosen = if *chosen >= last { 0 } else { *chosen + 1 }
+            }
+            KeyCode::Enter | KeyCode::Char(' ' | 'c' | 'y') => {
+                let piece = pieces[(*chosen).min(last)].clone();
+                self.copy_piece(piece);
+            }
+            // A number copies that row in one press.
+            KeyCode::Char(c @ '1'..='9') => {
+                if let Some(piece) = pieces.get(c as usize - '1' as usize).cloned() {
+                    self.copy_piece(piece);
+                }
+            }
+            KeyCode::Esc | KeyCode::Char('q' | 'C') => self.copying = None,
+            _ => {}
         }
     }
 
@@ -4261,6 +4301,9 @@ impl App {
             }
             return;
         }
+        if self.copying.is_some() {
+            return self.on_copying_key(key);
+        }
         if self.filtering {
             return self.on_filter_key(key);
         }
@@ -4435,7 +4478,7 @@ impl App {
                 KeyCode::Enter | KeyCode::Char('o') => self.open_selected(),
                 KeyCode::Char('s') => self.save_selected(),
                 KeyCode::Char('y') | KeyCode::Char('c') => self.copy_selected(),
-                KeyCode::Char('C') => self.copy_selected_code(),
+                KeyCode::Char('C') => self.copy_selected_piece(),
                 KeyCode::Char('r') => self.start_reacting(),
                 KeyCode::Char('R') | KeyCode::Char('a') => self.start_replying(),
                 KeyCode::Char('u') => self.start_unsending(),
@@ -4604,6 +4647,10 @@ impl App {
         {
             return;
         }
+        // A click or a scroll anywhere puts the list of pieces away.
+        if self.copying.take().is_some() {
+            return;
+        }
         let at = Position::new(mouse.column, mouse.row);
         let in_list = self.list_rect.contains(at);
         match mouse.kind {
@@ -4708,6 +4755,56 @@ mod tests {
     }
 
     #[test]
+    fn capital_c_lists_the_pieces_of_a_message() {
+        use crate::pieces::Kind;
+        let mut app = demo();
+        let key = |app: &mut App, code| {
+            app.on_terminal(Event::Key(KeyEvent::new(code, KeyModifiers::NONE)))
+        };
+        let select = |app: &mut App, chat: &str, words: &str| {
+            app.open_chat(chat);
+            let guid = app.convos[chat]
+                .messages
+                .iter()
+                .find(|m| m.body().contains(words))
+                .unwrap()
+                .guid
+                .clone();
+            app.selected = Some(format!("text:{guid}"));
+            app.focus = Focus::Browse;
+        };
+        let sam = "demo;-;sam";
+
+        // Several pieces: a list, and nothing copied until one is chosen.
+        select(&mut app, sam, "Chase the agent");
+        key(&mut app, KeyCode::Char('C'));
+        let (pieces, chosen) = app.copying.clone().expect("the list is open");
+        let kinds: Vec<Kind> = pieces.iter().map(|p| p.kind).collect();
+        assert_eq!(kinds, [Kind::Email, Kind::Phone, Kind::Reference]);
+        assert_eq!(chosen, 0);
+        // The keys go to the list, not to the conversation behind it.
+        let selected = app.selected.clone();
+        key(&mut app, KeyCode::Up);
+        assert_eq!(app.copying.as_ref().unwrap().1, 2, "up from the top wraps");
+        key(&mut app, KeyCode::Down);
+        key(&mut app, KeyCode::Down);
+        assert_eq!(app.copying.as_ref().unwrap().1, 1);
+        assert_eq!(app.selected, selected);
+        // A number with no row behind it does nothing.
+        key(&mut app, KeyCode::Char('7'));
+        assert!(app.copying.is_some());
+        key(&mut app, KeyCode::Esc);
+        assert!(app.copying.is_none());
+        assert!(app.focus == Focus::Browse, "Esc closed the list only");
+
+        // Nothing to pick out: no list, and a word about what c does.
+        select(&mut app, sam, "Page 4 is the only change");
+        key(&mut app, KeyCode::Char('C'));
+        assert!(app.copying.is_none());
+        assert!(app.status.as_ref().is_some_and(|(s, _)| s.contains("Nothing to pick out")));
+    }
+
+    #[test]
     fn nothing_half_done_follows_you_to_another_conversation() {
         let mut app = demo();
         let first = app.open.clone().unwrap();
@@ -4748,6 +4845,11 @@ mod tests {
         assert!(app.reacting.is_some());
         app.open_chat(&second);
         assert!(app.reacting.is_none());
+        app.open_chat(&first);
+        select_own_message(&mut app);
+        app.copying = Some((crate::pieces::find("a@example.com or 702-555-0142"), 0));
+        app.open_chat(&second);
+        assert!(app.copying.is_none());
         app.open_chat(&first);
         select_own_message(&mut app);
         app.start_unsending();

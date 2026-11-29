@@ -134,6 +134,8 @@ update banner. Do this only when the owner asks for a release.
     shown as dots), tests them and saves them
   - `theme.rs`: colours, including following the Omarchy theme
   - `codes.rs`: spotting one-time codes in message text
+  - `pieces.rs`: everything in a message that can be copied by itself
+    (code, link, email address, phone number, reference), for capital C
   - `store.rs`: the SQLite database (tables, whole messages and which
     stretches of each conversation are held complete, search, read
     markers)

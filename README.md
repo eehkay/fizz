@@ -30,6 +30,8 @@ conversations.
   row: daily reports from several numbers, sign-in codes, a project
 - New messages arrive live, with desktop notifications
 - One-time codes are picked out of messages, ready to copy
+- Copy just the link, email address, phone number or reference out of a
+  message, without the rest of it
 - On [Omarchy](https://omarchy.org): a bar widget showing unread
   conversations, where you can read and reply without opening Fizz
 - Follows the current Omarchy theme and re-colours itself when you switch;
@@ -349,7 +351,7 @@ The essentials:
 |              | `Enter`                     | On a voice message: play it in place. `Enter` or `Esc` stops it; `o` opens it in another app |
 |              | `s`                         | Save to `~/Downloads`        |
 |              | `c`                         | Copy the message's text (`y` works too) |
-|              | `C`                         | Copy just the one-time code in it (capital C) |
+|              | `C`                         | Copy one piece of it: a code, link, email address, phone number or reference (capital C) |
 |              | `R`                         | Reply to that message (capital R; helper) |
 |              | `r`                         | React with a tapback (needs the Private API helper) |
 |              | `e`                         | Edit a message you sent (helper; within about 15 minutes) |
@@ -526,7 +528,8 @@ When a message arrives that reads like a verification code ("Your code is
   without opening anything
 - `Ctrl+Y`, from anywhere in Fizz, copies the most recent one
 - in the conversation it is shown beneath the message; select the message
-  and press `C` (capital) to copy just the code
+  and press `C` (capital) to copy just the code (`C` then `Enter` if the
+  message holds something else to copy as well; see below)
 
 To have codes copied to the clipboard the moment they arrive, set
 `auto_copy = true` under `[codes]` in the settings. It is off by default
@@ -535,6 +538,22 @@ whole thing off.
 
 It looks for digit codes (4 to 8 digits, including forms like `123 456` and
 `G-123456`) in messages that mention a code, and stays quiet when unsure.
+
+## Copying part of a message
+
+Someone sends an address to email, a number to call, a link, a booking
+reference. `c` copies the whole message; capital `C` copies just the piece:
+
+- select the message (`Tab`, then `↑` `↓`, or click it) and press `C`
+- if the message holds one such piece, it is copied straight away
+- if it holds several, a short list opens: press a row's number, or move
+  with `↑` `↓` and press `Enter`. `Esc` closes it without copying
+
+It picks out one-time codes, links (including a bare `example.com/page`),
+email addresses, phone numbers, numbers of four digits or more (an order,
+an account, a gate code) and references that mix letters and digits
+(`LR-20418`, `WELCOME20`, a tracking number). Prices, percentages, times,
+dates and years are left out. Everything is copied as it was written.
 
 ## When a message fails to send
 

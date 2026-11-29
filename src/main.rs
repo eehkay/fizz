@@ -15,6 +15,7 @@ mod input;
 mod live;
 mod metrics;
 mod model;
+mod pieces;
 mod setup;
 mod storage;
 mod store;

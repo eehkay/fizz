@@ -1076,7 +1076,7 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
             ("Enter", "On a voice message: play it here. Enter or Esc stops it; o opens it in another app"),
             ("s", "Save the picture or file to Downloads"),
             ("c", "Copy the message's text (y works too)"),
-            ("C", "Copy just the one-time code in the message (capital C)"),
+            ("C", "Copy one piece of it: a code, link, email, phone number or reference (capital C; a list opens if there are several)"),
             ("R", "Reply to that message (capital R, or a)"),
             ("r", "React: pick a tapback (needs the server's Private API helper)"),
             ("e", "Edit a message you sent (within about 15 minutes)"),
@@ -1617,6 +1617,49 @@ fn draw_convo(frame: &mut Frame, app: &mut App, area: Rect) {
                     Span::styled(format!("{label}{}", pad(fill)), style),
                     cell.intersection(row),
                 );
+            }
+        }
+    }
+
+    // The pieces of the selected message that can be copied, one to a row.
+    if let Some((pieces, chosen)) = &app.copying {
+        let widest = pieces.iter().map(|p| width(&p.text)).max().unwrap_or(0);
+        let w = ((widest + 15) as u16).clamp(24, area.width.saturating_sub(2).max(24));
+        let h = pieces.len() as u16 + 2;
+        let popup = Rect::new(
+            input_area.x + 1,
+            input_area.y.saturating_sub(h),
+            w.min(area.width),
+            h.min(input_area.y.saturating_sub(area.y)),
+        );
+        if popup.height > 2 {
+            frame.render_widget(Clear, popup);
+            let block = Block::bordered()
+                .border_type(BorderType::Rounded)
+                .border_style(Style::new().fg(theme.accent))
+                .title(Span::styled(" Copy ", Style::new().fg(theme.accent)));
+            let rows = block.inner(popup);
+            frame.render_widget(block, popup);
+            for (i, piece) in pieces.iter().take(usize::from(rows.height)).enumerate() {
+                let picked = i == *chosen;
+                let on = |fg| {
+                    if picked {
+                        Style::new().fg(theme.on_accent).bg(theme.accent)
+                    } else {
+                        Style::new().fg(fg)
+                    }
+                };
+                // Number, kind, then the piece itself; padded so the
+                // highlight is a solid bar.
+                let lead = format!(" {}  {:<6}  ", i + 1, piece.kind.label());
+                let room = usize::from(rows.width).saturating_sub(width(&lead) + 1);
+                let text = truncate(&piece.text, room);
+                let fill = room.saturating_sub(width(&text)) + 1;
+                let line = Line::from(vec![
+                    Span::styled(lead, on(theme.muted)),
+                    Span::styled(format!("{text}{}", pad(fill)), on(theme.bright)),
+                ]);
+                frame.render_widget(line, Rect::new(rows.x, rows.y + i as u16, rows.width, 1));
             }
         }
     }
@@ -2186,10 +2229,14 @@ fn build_items(app: &App, chat: &Chat, convo: &Convo, w: u16) -> Vec<Item> {
             && crate::config::settings().codes.detect
             && let Some(code) = crate::codes::find(&message.body())
         {
+            // With a link or a number in the message as well, C opens a
+            // list, where the code is the first row.
+            let alone = crate::pieces::find(&message.body()).len() < 2;
+            let how = if alone { "  ·  C copies it when selected" } else { "  ·  C then Enter copies it when selected" };
             items.push(Item::Line(Line::from(vec![
                 Span::styled(" Code ", muted),
                 Span::styled(code, Style::new().fg(theme.accent).add_modifier(Modifier::BOLD)),
-                Span::styled("  ·  C copies it when selected", muted),
+                Span::styled(how, muted),
             ])));
         }
 
@@ -2292,6 +2339,8 @@ fn draw_status(frame: &mut Frame, app: &App, area: Rect) {
         &[("⏎", "save edit"), ("esc", "cancel")]
     } else if app.reacting.is_some() {
         &[("←→", "choose"), ("1-6", "pick"), ("⏎", "send"), ("esc", "cancel")]
+    } else if app.copying.is_some() {
+        &[("↑↓", "choose"), ("1-9", "pick"), ("⏎", "copy"), ("esc", "cancel")]
     } else if app.picking.is_some() && app.pick_group {
         &[("type", "a name"), ("↑↓", "choose"), ("⏎", "add, or start the group"), ("⌫", "remove last"), ("esc", "cancel")]
     } else if app.picking.is_some() {
@@ -2302,6 +2351,15 @@ fn draw_status(frame: &mut Frame, app: &App, area: Rect) {
         &[("↑↓", "move"), ("⏎", "open"), ("n", "new"), ("G", "new group"), ("f", "folder"), ("/", "search"), ("?", "help"), ("q", "quit")]
     } else if app.focus == Focus::Browse && app.selected_failed() {
         &[("⏎", "try again"), ("x", "discard"), ("esc", "back")]
+    } else if app.focus == Focus::Browse
+        && app
+            .selected_text()
+            .is_some_and(|m| !m.is_from_me && !crate::pieces::find(&m.body()).is_empty())
+    {
+        // Someone else's message with a link, a number or the like in it:
+        // say that C copies just that, in the room edit and unsend (which
+        // are for your own messages) would have taken.
+        &[("↑↓", "select"), ("R", "reply"), ("r", "react"), ("c", "copy"), ("C", "copy a part"), ("?", "help")]
     } else if app.focus == Focus::Browse && app.selected_text().is_some() {
         &[("↑↓", "select"), ("R", "reply"), ("r", "react"), ("c", "copy"), ("e", "edit"), ("u", "unsend"), ("?", "help")]
     } else if app.focus == Focus::Browse && app.selected_playing() {
