@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "eehkay.fizz",
   "name": "Fizz",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "author": "eehkay",
   "license": "MIT",
   "description": "iMessage in the Omarchy bar, through Fizz: an unread count, your recent conversations, and a reply box.",

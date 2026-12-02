@@ -250,11 +250,24 @@ pub async fn update(check_only: bool) -> Result<()> {
     let fizz = std::env::current_exe().ok();
     // The bar widget's files are part of Fizz, so they are renewed with it,
     // by the new version.
-    let refresh_widget = move || {
-        if crate::widget::installed()
-            && let Some(fizz) = &fizz
-        {
-            let _ = std::process::Command::new(fizz).args(["widget", "refresh"]).status();
+    let refresh_widget = {
+        let fizz = fizz.clone();
+        move || {
+            if crate::widget::installed()
+                && let Some(fizz) = &fizz
+            {
+                let _ = std::process::Command::new(fizz).args(["widget", "refresh"]).status();
+            }
+        }
+    };
+    // What the update brought, as the new version's changelog tells it.
+    // Older versions had no changelog, and say nothing.
+    let whats_new = move || {
+        if let Some(fizz) = &fizz {
+            println!("\nWhat's new:\n");
+            let _ = std::process::Command::new(fizz)
+                .args(["changes", "--since", env!("CARGO_PKG_VERSION")])
+                .status();
         }
     };
     let release = built_release();
@@ -278,7 +291,8 @@ pub async fn update(check_only: bool) -> Result<()> {
     if !release.is_empty() {
         install_release(&latest).await?;
         refresh_widget();
-        println!("\nDone. Quit Fizz and open it again to use {latest}.");
+        whats_new();
+        println!("\nDone. Quit Fizz and open it again to use {latest}; press w there to see this again.");
         return Ok(());
     }
 
@@ -288,16 +302,11 @@ pub async fn update(check_only: bool) -> Result<()> {
         "couldn't pull the new version. If you have changed files in that folder, \
          set them aside (git stash) and try again",
     )?;
-    println!("\nWhat's new:");
-    let _ = run(
-        "git",
-        &["--no-pager", "log", "--format=  %s", &format!("{built}..HEAD")],
-        &source,
-    );
     println!("\nBuilding (this takes a minute)…\n");
     run("cargo", &["install", "--path", ".", "--locked"], &source)?;
     refresh_widget();
-    println!("\nDone. Quit Fizz and open it again to use the new version.");
+    whats_new();
+    println!("\nDone. Quit Fizz and open it again to use the new version; press w there to see this again.");
     Ok(())
 }
 

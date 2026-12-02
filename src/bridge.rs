@@ -8,18 +8,20 @@
 //! Out, one line per change:
 //!
 //! ```json
-//! {"v":2,"demo":false,"online":true,"loading":false,"error":null,"unread":2,
+//! {"v":3,"demo":false,"online":true,"loading":false,"error":null,"unread":2,
 //!  "chats":[{"id":"…","title":"Maya","group":false,"unread":true,
 //!            "time":1790000000000,"preview":"See you at 6","from_me":false,
-//!            "folder":null}],
+//!            "pinned":false,"muted":false,"folder":null}],
 //!  "open":{"id":"…","title":"Maya","group":false,"loading":false,"error":null,
 //!          "messages":[{"id":"…","from_me":false,"sender":"Maya","text":"…",
 //!                       "time":1790000000000,"pending":false,"failed":null,
 //!                       "note":false,"attachments":[],"reactions":[]}]}}
 //! ```
 //!
-//! `chats` is the chat list as Fizz shows it: conversations in no folder,
-//! and one row for each folder, newest first. A folder's row has an id
+//! `chats` is the chat list as Fizz shows it: pinned conversations first,
+//! in the order they were pinned; then conversations in no folder, and one
+//! row for each folder, newest first. A muted conversation can still be
+//! `unread`, but is left out of the count at the top and in its folder's. A folder's row has an id
 //! beginning `folder:` (never one to open or send to) and a `folder` with
 //! how many conversations are in it, how many of those are unread, and the
 //! newest of them as `chats` rows of their own (with `folder` null):
@@ -56,7 +58,7 @@ use crate::config::Config;
 use crate::model::{Chat, Message};
 
 /// Bumped when a field changes meaning, so a widget can tell.
-const VERSION: u32 = 2;
+const VERSION: u32 = 3;
 /// How many conversations and how much of the open one are sent.
 const CHATS: usize = 12;
 const MESSAGES: usize = 30;
@@ -68,7 +70,8 @@ struct State {
     online: Option<bool>,
     loading: bool,
     error: Option<String>,
-    /// Unread conversations, counting those below the ones listed.
+    /// Unread conversations, counting those below the ones listed, and
+    /// leaving out muted ones.
     unread: usize,
     chats: Vec<ChatRow>,
     open: Option<Open>,
@@ -83,13 +86,17 @@ struct ChatRow {
     time: i64,
     preview: String,
     from_me: bool,
+    pinned: bool,
+    /// No notifications, and not in the unread counts.
+    muted: bool,
     /// What is in it, when the row stands for a folder.
     folder: Option<Folder>,
 }
 
 #[derive(Serialize)]
 struct Folder {
-    /// Conversations in it, and how many of them are unread.
+    /// Conversations in it, and how many of them are unread (and not
+    /// muted).
     count: usize,
     unread: usize,
     /// The newest of them.
@@ -138,7 +145,7 @@ fn chat_row(app: &App, chat: &Chat) -> ChatRow {
         let members: Vec<&Chat> = app.folder_members(name).collect();
         Folder {
             count: members.len(),
-            unread: members.iter().filter(|c| app.is_unread(c)).count(),
+            unread: members.iter().filter(|c| app.counts_unread(c)).count(),
             chats: members.iter().take(CHATS).map(|c| chat_row(app, c)).collect(),
         }
     });
@@ -150,6 +157,8 @@ fn chat_row(app: &App, chat: &Chat) -> ChatRow {
         time: chat.last_activity(),
         preview: last.map(Message::summary).unwrap_or_default(),
         from_me: last.is_some_and(|m| m.is_from_me),
+        pinned: app.is_pinned(&chat.guid),
+        muted: app.is_muted(&chat.guid),
         folder,
     }
 }
@@ -235,7 +244,7 @@ fn state(app: &App, demo: bool) -> State {
         online: app.online,
         loading: app.chats_loading && app.chats.is_empty(),
         error: app.chats_error.clone(),
-        unread: app.chats.iter().filter(|c| app.is_unread(c)).count(),
+        unread: app.chats.iter().filter(|c| app.counts_unread(c)).count(),
         // Headless, the list is never inside a folder: this is the main one.
         chats: app
             .visible()
@@ -345,8 +354,9 @@ pub async fn run(config: Option<Config>) -> Result<()> {
             }
             _ = marks.tick(), if !demo => {
                 app.reload_seen();
-                // And folders changed in the full app.
+                // And folders, pins and mutes changed in the full app.
                 app.reload_filed();
+                app.reload_flags();
                 // And what was read on the phone, so the count comes down.
                 app.check_read_elsewhere();
             }
@@ -460,6 +470,23 @@ mod tests {
         let row = read.chats.iter().find(|c| c.id == "folder:Work").unwrap();
         assert!(!row.unread);
         assert_eq!(row.folder.as_ref().unwrap().unread, 0);
+    }
+
+    #[test]
+    fn pins_lead_and_muted_conversations_are_not_counted() {
+        use crate::app::{MUTED, PINNED};
+        let mut app = demo();
+        let before = state(&app, true);
+        let (sam, dana) = (before.chats[2].id.clone(), before.chats[4].id.clone());
+        assert!(before.chats[2].unread && before.unread >= 1);
+        app.set_flag(&dana, PINNED, true);
+        app.set_flag(&sam, MUTED, true);
+        let after = state(&app, true);
+        assert_eq!(after.chats[0].id, dana);
+        assert!(after.chats[0].pinned && !after.chats[0].muted);
+        let row = after.chats.iter().find(|c| c.id == sam).unwrap();
+        assert!(row.unread && row.muted, "still unread, but quiet");
+        assert_eq!(after.unread, before.unread - 1);
     }
 
     #[test]

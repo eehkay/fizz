@@ -253,13 +253,21 @@ fizz update
 
 Then quit Fizz and open it again. `fizz update --check` only looks.
 
+### What's new
+
+Each version's changes, and how to use them, are in
+[CHANGELOG.md](CHANGELOG.md). `fizz update` prints the ones it just
+installed. In the app, press `w` (or `F3`) to read them, and after an
+update Fizz says so once when it starts. `fizz changes` prints the whole
+list; `fizz changes --since 0.7.0` prints what came after that version.
+
 How it updates depends on how it was installed, and it works that out
 itself:
 
 - **Installed with the script:** it downloads the new release for your
   computer, checks it against its checksum, and replaces itself.
 - **Built from source:** it pulls the new code into the folder you cloned,
-  shows what changed, and rebuilds. Keep that folder where it is.
+  rebuilds, and shows what changed. Keep that folder where it is.
 
 Nothing about you or your messages is sent: the check only asks GitHub what
 the latest version is. To turn checking off, set `check = false` under
@@ -273,6 +281,7 @@ fizz setup     # enter or change the server address and password
 fizz check     # test the connection without opening the app
 fizz config    # open the settings file in your $EDITOR
 fizz update    # install the newest version (--check only looks)
+fizz changes   # what's new in each version (--since 0.7.0 for what came after one)
 fizz storage   # what Fizz keeps on disk, against each store's limit
 fizz index     # the messages stored for search and for opening at once ("fizz index delete" removes them)
 fizz widget    # put Fizz in the Omarchy bar ("install", or "remove")
@@ -336,6 +345,9 @@ The essentials:
 |              | `D`                         | Delete the conversation everywhere (capital D; asks first) |
 |              | `/`                         | Search conversations, contacts and message text |
 |              | `f`                         | Put the conversation in a folder, or take it out |
+|              | `p`                         | Pin the conversation to the top, or unpin it |
+|              | `m`                         | Mute the conversation, or unmute it |
+|              | `u`                         | Mark the conversation unread (or read, if it is unread) |
 |              | `q`                         | Quit                         |
 | Writing      | `Enter`                     | Send                         |
 |              | `Shift+Enter` or `Ctrl+J`   | New line                     |
@@ -355,10 +367,12 @@ The essentials:
 |              | `R`                         | Reply to that message (capital R; helper) |
 |              | `r`                         | React with a tapback (needs the Private API helper) |
 |              | `e`                         | Edit a message you sent (helper; within about 15 minutes) |
+|              | `f`                         | Forward the message's text, or the selected picture or file |
 |              | `u`                         | Unsend a message you sent (helper; within about 2 minutes) |
 | Anywhere     | `?` / `F1`                  | Help                         |
 |              | `Ctrl+Y`                    | Copy the latest one-time code that arrived |
 |              | `i` / `F2`                  | Stats (see below)            |
+|              | `w` / `F3`                  | What's new in each version, and how to use it |
 |              | `Ctrl+C`                    | Quit                         |
 
 The mouse works too: click a conversation to open it, wheel to scroll, click
@@ -413,6 +427,26 @@ Good to know:
 - Folders are Fizz's own, kept in its database on this computer. Messages
   on your phone and Mac still lists those conversations separately. The
   bar widget shows the same folders.
+
+## Pinning, muting and marking unread
+
+Three more keys in the chat list, each pressed again to undo:
+
+- **`p` pins** a conversation to the top of the list. Pinned ones stay
+  there, in the order you pinned them, whatever arrives elsewhere, and
+  show `▴` beside their time. One that is also in a folder is listed in
+  both places.
+- **`m` mutes** a conversation: no notification or sound for it, and it
+  is left out of the unread count (the bar widget's included). It still
+  gets its unread dot, in grey, so you can see there is something there.
+- **`u` marks** a conversation unread, to come back to. It stays unread
+  until you open it, or read something newer in it on another device.
+  On a conversation that is unread already, `u` marks it read instead.
+  With the Private API helper connected, marking read or unread is passed
+  on to the Mac, so your phone follows.
+
+Like folders, pins and mutes are Fizz's own, kept on this computer. The
+bar widget shows them too.
 
 ### Searching message text
 
@@ -558,6 +592,18 @@ is picked out when the message says what it is: "your code is: SPRINGVIP",
 Prices, percentages, times, dates and years are left out. Everything is
 copied as it was written.
 
+## Forwarding a message
+
+Select a message (`Tab`, then `↑` `↓`) and press `f`. Type a name to find
+the conversation to send it to, and press Enter. That conversation opens
+with the message's text in its message box, or the selected picture or
+file attached, and nothing goes until you press Enter there, so you can add
+a word first or change your mind. A message with several pictures forwards
+the one selected.
+
+Forwarding a picture or file downloads it from the Mac first, so it needs a
+real server rather than the demo.
+
 ## When a message fails to send
 
 It stays in the conversation marked "Not sent" with the reason. `Ctrl+R`
@@ -676,7 +722,7 @@ What Fizz uses it for today:
   AppleScript. Set `send_method` to `"apple-script"` or `"private-api"`
   to use one for everything.
 - Opening a chat marks it read on the Mac, which clears it on your other
-  devices.
+  devices, and `u` in the chat list marks one unread there too.
 - Tapbacks: select a message with `Tab`, press `r`, and pick one of the
   six (arrows and Enter, or `1` to `6`). Picking the one you already gave
   removes it.

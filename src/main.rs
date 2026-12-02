@@ -4,6 +4,7 @@ mod api;
 mod app;
 mod audio;
 mod bridge;
+mod changes;
 mod codes;
 mod config;
 mod demo;
@@ -53,6 +54,8 @@ Usage:
   fizz check      Test the connection and print what was found
   fizz config     Open the settings file in your editor
   fizz update     Install the newest version (--check only looks)
+  fizz changes    What's new in each version (--since 0.8.0 for what
+                  came after one); w shows the same in the app
   fizz storage    Show what Fizz keeps on disk and each store's limit
   fizz index      Show what messages are stored for word search and for
                   opening conversations at once (add: delete, to remove
@@ -151,6 +154,10 @@ async fn main() -> Result<()> {
     }
     if is("update") {
         return update::update(has("--check")).await;
+    }
+    if is("changes") {
+        changes::print(&args);
+        return Ok(());
     }
     if is("sound") {
         // Play the notification sound, to hear it or check it works.

@@ -254,6 +254,15 @@ impl Api {
         Ok(())
     }
 
+    /// Mark a chat unread on the Mac, so the user's other devices show it
+    /// unread too. Needs the Private API helper, like marking it read.
+    pub async fn mark_unread(&self, chat: &str) -> Result<()> {
+        let _: Value = self
+            .post(&format!("/chat/{}/unread", encode(chat)), json!({}))
+            .await?;
+        Ok(())
+    }
+
     /// One chat with its participants.
     pub async fn chat(&self, guid: &str) -> Result<Chat> {
         self.get(&format!("/chat/{}", encode(guid)), &[("with", "participants")])

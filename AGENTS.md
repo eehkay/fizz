@@ -66,8 +66,10 @@ is). `fizz update --check` only reports.
 
 ## Releasing a new version
 
-Bump `version` in `Cargo.toml`, commit, then push a matching tag
-(`git tag v0.2.0 && git push origin v0.2.0`). The Release workflow builds
+In `CHANGELOG.md`, rename `## Unreleased` to the version and date
+(`## 0.9.0 — 2026-12-02`). Bump `version` in `Cargo.toml`, commit, then
+push a matching tag (`git tag v0.9.0 && git push origin v0.9.0`). The
+release's notes are that section of the changelog. The Release workflow builds
 each platform and publishes the downloads; script installs then see the
 update banner. Do this only when the owner asks for a release.
 
@@ -112,6 +114,13 @@ update banner. Do this only when the owner asks for a release.
 
 ## Working on the code
 
+- Anything a user would notice gets a line under `## Unreleased` at the
+  top of `CHANGELOG.md`, in the same commit: what it does and the key or
+  command that does it, written for the person using Fizz. The app shows
+  this file (`w`), as do `fizz changes` and `fizz update`, so keep to its
+  shape: `## ` per version, `- ` per change, `**bold**` for the change's
+  name, backticks for keys.
+
 - `cargo test` runs the unit tests; `cargo build` should be warning-free.
 - Layout of `src/`:
   - `main.rs`: commands and the event loop
@@ -138,7 +147,7 @@ update banner. Do this only when the owner asks for a release.
     (code, link, email address, phone number, reference), for capital C
   - `store.rs`: the SQLite database (tables, whole messages and which
     stretches of each conversation are held complete, search, read
-    markers)
+    markers, folders, and the pins, mutes and marked-unread in `flags`)
   - `index.rs`: keeping it in step with the server (catching up, live
     messages, and the download of all history for word search)
   - `storage.rs`: keeping the caches within their limits, and the
@@ -146,6 +155,7 @@ update banner. Do this only when the owner asks for a release.
   - `metrics.rs`: timings and usage for the stats screen
   - `update.rs`: finding a newer release or commit, the banner's source,
     and `fizz update` for both kinds of install
+  - `changes.rs`: `CHANGELOG.md`, built in, for `w` and `fizz changes`
   - `model.rs`: the server's data shapes
   - `demo.rs`: the made-up data
 - Startup paints from the snapshot first and refreshes behind it, so

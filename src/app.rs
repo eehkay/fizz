@@ -160,6 +160,12 @@ pub enum AppEvent {
         guid: String,
         result: Result<String, String>,
     },
+    /// A picture or file being forwarded is on disk (or could not be got),
+    /// to go in this conversation's message box.
+    Forward {
+        chat: String,
+        result: Result<PathBuf, String>,
+    },
 }
 
 /// What is kept between runs so the next start can show something at once.
@@ -225,6 +231,30 @@ pub enum FilingChoice {
     New(String),
     /// Out of the folder it is in, back to the main list.
     Out(String),
+}
+
+/// The marks on a conversation that Fizz keeps for itself (see
+/// `store::flags`).
+pub const PINNED: &str = "pinned";
+pub const MUTED: &str = "muted";
+pub const MARKED_UNREAD: &str = "unread";
+
+/// How many conversations the forward chooser lists.
+const FORWARD_CHOICES: usize = 8;
+
+/// What is being forwarded: the text of a message, or one of its files.
+#[derive(Clone)]
+pub enum Forwardable {
+    Text(String),
+    File(Attachment),
+}
+
+/// Choosing the conversation to forward something to.
+pub struct Forwarding {
+    pub what: Forwardable,
+    /// What has been typed, to find the conversation.
+    pub typed: String,
+    pub index: usize,
 }
 
 /// One conversation's loaded history.
@@ -402,6 +432,9 @@ pub struct App {
     /// The help screen, and how far it is scrolled.
     pub help: bool,
     pub help_scroll: u16,
+    /// The what's-new screen, and how far it is scrolled.
+    pub changes: bool,
+    pub changes_scroll: u16,
     /// Whether the terminal window has keyboard focus, when it tells us.
     window_focused: bool,
     notify: bool,
@@ -455,6 +488,16 @@ pub struct App {
     pub in_folder: Option<String>,
     /// The folder chooser, while it is up.
     pub filing: Option<Filing>,
+    /// Pinned conversations, in the order they were pinned.
+    pinned_chats: Vec<String>,
+    /// Muted conversations: no notifications, and not in the unread count.
+    muted: HashSet<String>,
+    /// Conversations marked unread by hand, and when. Only reading them
+    /// (here, or on another device after that moment) takes it away.
+    marked_unread: HashMap<String, i64>,
+    last_flags: Instant,
+    /// The forward chooser, while it is up.
+    pub forwarding: Option<Forwarding>,
     /// Chats where the other side is typing, and since when.
     typing_theirs: HashMap<String, Instant>,
     /// The chat we have told "typing…" to, if any.
@@ -606,6 +649,8 @@ impl App {
             splash_until: None,
             help: false,
             help_scroll: 0,
+            changes: false,
+            changes_scroll: 0,
             window_focused: true,
             // FIZZ_NOTIFY=0 turns them off for one run without editing settings.
             notify: std::env::var("FIZZ_NOTIFY").map_or(
@@ -630,6 +675,11 @@ impl App {
             },
             in_folder: None,
             filing: None,
+            pinned_chats: Vec::new(),
+            muted: HashSet::new(),
+            marked_unread: HashMap::new(),
+            last_flags: Instant::now(),
+            forwarding: None,
             filter: String::new(),
             filtering: false,
             convos: HashMap::new(),
@@ -740,6 +790,7 @@ impl App {
             }
         }
         self.restore();
+        self.note_new_version();
         if crate::index::enabled() {
             self.indexing = Some(crate::index::Progress::load());
         }
@@ -780,6 +831,38 @@ impl App {
                 }
             });
         }
+    }
+
+    /// The first run of a new version says so, once, and where to read
+    /// what it brought.
+    fn note_new_version(&mut self) {
+        const KEY: &str = "version_seen";
+        let now = env!("CARGO_PKG_VERSION");
+        let Some(conn) = &self.store else { return };
+        let before = crate::store::state(conn, KEY);
+        if before.as_deref() == Some(now) {
+            return;
+        }
+        let _ = crate::store::set_state(conn, KEY, now);
+        let news = match &before {
+            Some(old) => !crate::changes::since(old).is_empty(),
+            None => true,
+        };
+        if news {
+            self.set_status(format!("Fizz {now} · press w to see what's new"));
+            // Long enough to be noticed behind the first screen.
+            if let Some((_, at)) = &mut self.status {
+                *at = Instant::now() + Duration::from_secs(40);
+            }
+        }
+    }
+
+    /// `w` (or F3): open or close the what's-new screen.
+    fn toggle_changes(&mut self) {
+        self.changes = !self.changes;
+        self.changes_scroll = 0;
+        self.help = false;
+        self.stats = false;
     }
 
     /// As [`App::start`], for `fizz bridge`: the chat list, names and read
@@ -823,7 +906,150 @@ impl App {
             self.seen = crate::store::seen(conn);
             self.filed = crate::store::filed(conn);
         }
+        self.reload_flags();
         self.rebuild_folders();
+    }
+
+    /// Read the pins, mutes and marks from the database again: another
+    /// running Fizz (the bar widget's bridge, or the app) may have changed
+    /// them.
+    pub fn reload_flags(&mut self) {
+        self.last_flags = Instant::now();
+        let Some(conn) = &self.store else { return };
+        let (mut pinned, mut muted, mut marked) = (Vec::new(), HashSet::new(), HashMap::new());
+        for (chat, flag, at) in crate::store::flags(conn) {
+            match flag.as_str() {
+                PINNED => pinned.push(chat),
+                MUTED => {
+                    muted.insert(chat);
+                }
+                MARKED_UNREAD => {
+                    marked.insert(chat, at);
+                }
+                _ => {}
+            }
+        }
+        self.pinned_chats = pinned;
+        self.muted = muted;
+        self.marked_unread = marked;
+    }
+
+    /// Put a mark on a conversation, or take it off, here and in the
+    /// database.
+    pub fn set_flag(&mut self, chat: &str, flag: &str, on: bool) {
+        let now = chrono::Utc::now().timestamp_millis();
+        match (flag, on) {
+            (PINNED, true) => {
+                if !self.pinned_chats.iter().any(|c| c == chat) {
+                    self.pinned_chats.push(chat.to_string());
+                }
+            }
+            (PINNED, false) => self.pinned_chats.retain(|c| c != chat),
+            (MUTED, true) => {
+                self.muted.insert(chat.to_string());
+            }
+            (MUTED, false) => {
+                self.muted.remove(chat);
+            }
+            (MARKED_UNREAD, true) => {
+                self.marked_unread.insert(chat.to_string(), now);
+            }
+            (MARKED_UNREAD, false) => {
+                if self.marked_unread.remove(chat).is_none() {
+                    // Nothing to take off: spare the database the write.
+                    return;
+                }
+            }
+            _ => return,
+        }
+        if let Some(conn) = &self.store
+            && let Err(e) = crate::store::set_flag(conn, chat, flag, on.then_some(now))
+        {
+            crate::config::log(&format!("couldn't save a conversation's {flag} mark: {e:#}"));
+        }
+    }
+
+    pub fn is_pinned(&self, guid: &str) -> bool {
+        self.pinned_chats.iter().any(|c| c == guid)
+    }
+
+    pub fn is_muted(&self, guid: &str) -> bool {
+        self.muted.contains(guid)
+    }
+
+    /// Whether a conversation adds to the unread count: unread, and not
+    /// muted.
+    pub fn counts_unread(&self, chat: &Chat) -> bool {
+        !self.is_muted(&chat.guid) && self.is_unread(chat)
+    }
+
+    /// The conversation under the list cursor, if it is one: not a
+    /// folder's row, the way out of one, or a conversation not yet begun.
+    fn cursor_chat(&mut self, verb: &str, done: &str) -> Option<String> {
+        let guid = self.cursor.clone()?;
+        if guid.starts_with(FOLDER) || guid == BACK {
+            self.set_status(format!("Open the folder, then {verb} a conversation in it"));
+            return None;
+        }
+        if guid.starts_with("new:") {
+            self.set_status(format!("A conversation can be {done} once it has a message in it"));
+            return None;
+        }
+        Some(guid)
+    }
+
+    /// `p` in the chat list: pin the conversation to the top, or unpin it.
+    fn toggle_pin(&mut self) {
+        let Some(guid) = self.cursor_chat("pin", "pinned") else { return };
+        let on = !self.is_pinned(&guid);
+        self.set_flag(&guid, PINNED, on);
+        // The cursor goes with it, to the top or back among the rest.
+        self.cursor = Some(guid);
+        self.set_status(if on { "Pinned to the top" } else { "Unpinned" }.into());
+    }
+
+    /// `m` in the chat list: mute the conversation, or unmute it.
+    fn toggle_mute(&mut self) {
+        let Some(guid) = self.cursor_chat("mute", "muted") else { return };
+        let on = !self.is_muted(&guid);
+        self.set_flag(&guid, MUTED, on);
+        self.set_status(
+            if on {
+                "Muted: no notifications, and left out of the unread count"
+            } else {
+                "Unmuted"
+            }
+            .into(),
+        );
+    }
+
+    /// `u` in the chat list: mark the conversation unread, or read if it
+    /// is unread already.
+    fn toggle_unread(&mut self) {
+        let Some(guid) = self.cursor_chat("mark", "marked unread") else { return };
+        let Some(chat) = self.chats.iter().find(|c| c.guid == guid).cloned() else {
+            return;
+        };
+        if self.is_unread(&chat) {
+            self.mark_seen(&guid);
+            return self.set_status("Marked read".into());
+        }
+        self.set_flag(&guid, MARKED_UNREAD, true);
+        self.set_status("Marked unread".into());
+        // Tell the Mac too, so the phone shows it unread as well.
+        if self.helper
+            && crate::config::settings().messages.mark_read
+            && let Some(api) = self.api.clone()
+        {
+            // Marking it read again later must not be skipped as done.
+            self.marked.remove(&guid);
+            tokio::spawn(async move {
+                match api.mark_unread(&guid).await {
+                    Ok(()) => crate::config::log("marked a chat unread on the server"),
+                    Err(e) => crate::config::log(&format!("mark unread failed: {e:#}")),
+                }
+            });
+        }
     }
 
     /// Take in read markers another running Fizz has written since ours
@@ -954,9 +1180,15 @@ impl App {
             return false;
         }
         if let Some(folder) = chat.guid.strip_prefix(FOLDER) {
-            // A folder is unread while anything in it is.
-            return self.folder_members(folder).any(|c| self.is_unread(c));
+            // A folder is unread while anything in it is (that is not muted).
+            return self.folder_members(folder).any(|c| self.counts_unread(c));
         }
+        self.marked_unread.contains_key(&chat.guid) || self.unread_messages(chat)
+    }
+
+    /// Whether a conversation has messages nobody has read, leaving aside
+    /// a mark made by hand.
+    fn unread_messages(&self, chat: &Chat) -> bool {
         if self.unread.contains(&chat.guid) {
             return true;
         }
@@ -972,6 +1204,10 @@ impl App {
     fn read_elsewhere(&mut self, guid: &str, through: i64) {
         self.unread.remove(guid);
         self.read_checks.remove(guid);
+        // A mark made by hand stays, unless what was read came after it.
+        if self.marked_unread.get(guid).is_some_and(|at| *at < through) {
+            self.set_flag(guid, MARKED_UNREAD, false);
+        }
         if self.seen.get(guid).is_none_or(|at| *at < through) {
             self.seen.insert(guid.to_string(), through);
             if let Some(conn) = &self.store {
@@ -995,7 +1231,9 @@ impl App {
         let due: Vec<String> = self
             .chats
             .iter()
-            .filter(|c| !c.is_draft() && self.open.as_deref() != Some(c.guid.as_str()) && self.is_unread(c))
+            .filter(|c| {
+                !c.is_draft() && self.open.as_deref() != Some(c.guid.as_str()) && self.unread_messages(c)
+            })
             .filter(|c| {
                 self.read_checks.get(&c.guid).is_none_or(|(asked, times)| {
                     // 10 s, 20 s, 40 s... up to about ten minutes apart.
@@ -1033,6 +1271,7 @@ impl App {
     /// restarts, and passed on to the server when it can accept it.
     fn mark_seen(&mut self, guid: &str) {
         self.unread.remove(guid);
+        self.set_flag(guid, MARKED_UNREAD, false);
         if guid.starts_with("new:") {
             return;
         }
@@ -1077,16 +1316,22 @@ impl App {
                 .chain(self.folder_members(folder))
                 .collect();
         }
-        // The main list: conversations in no folder, and one row for each
-        // folder, all in order of when anything last happened in them.
+        // The main list: pinned conversations first, in the order they
+        // were pinned (wherever they are filed); then conversations in no
+        // folder and one row for each folder, all in order of when
+        // anything last happened in them.
+        let pinned = self
+            .pinned_chats
+            .iter()
+            .filter_map(|guid| self.chats.iter().find(|c| &c.guid == guid));
         let mut rows: Vec<&Chat> = self
             .chats
             .iter()
-            .filter(|c| !self.filed.contains_key(&c.guid))
+            .filter(|c| !self.filed.contains_key(&c.guid) && !self.is_pinned(&c.guid))
             .chain(&self.folder_rows)
             .collect();
         rows.sort_by_key(|c| std::cmp::Reverse(c.last_activity()));
-        rows
+        pinned.chain(rows).collect()
     }
 
     // ----- folders -----------------------------------------------------
@@ -1260,6 +1505,137 @@ impl App {
             FilingChoice::New(name) => format!("Moved to a new folder, “{name}”"),
             FilingChoice::Out(name) => format!("Taken out of “{name}”"),
         });
+    }
+
+    // ----- forwarding ------------------------------------------------------
+
+    /// `f` on a selected message: choose a conversation to forward it to.
+    /// What is selected goes: the message's text, or the one picture or
+    /// file.
+    fn start_forwarding(&mut self) {
+        let Some((message, part)) = self.selected_message() else {
+            return;
+        };
+        if message.pending || message.failed.is_some() {
+            return self.set_status("That message has not been sent yet".into());
+        }
+        if message.date_retracted.is_some() {
+            return self.set_status("That message was unsent".into());
+        }
+        let file = message
+            .attachments
+            .iter()
+            .filter(|a| !a.is_plugin_payload())
+            .nth(part)
+            .cloned();
+        let what = match file {
+            Some(attachment) => Forwardable::File(attachment),
+            None => {
+                let text = message.body();
+                if text.trim().is_empty() {
+                    return self.set_status("Nothing in that message to forward".into());
+                }
+                Forwardable::Text(text)
+            }
+        };
+        if matches!(what, Forwardable::File(_)) && self.api.is_none() {
+            return self.set_status("Forwarding pictures and files needs a real server (this is the demo)".into());
+        }
+        self.forwarding = Some(Forwarding {
+            what,
+            typed: String::new(),
+            index: 0,
+        });
+    }
+
+    /// The conversations the forward chooser offers for what has been
+    /// typed: loaded ones, newest first, then older ones from the server's
+    /// full list. Never the one it comes from.
+    pub fn forward_choices(&self) -> Vec<&Chat> {
+        let Some(forwarding) = &self.forwarding else {
+            return Vec::new();
+        };
+        let needle = forwarding.typed.trim().to_lowercase();
+        let fits = |c: &&Chat| {
+            !c.is_draft()
+                && self.open.as_deref() != Some(c.guid.as_str())
+                && (needle.is_empty() || self.chat_matches(c, &needle))
+        };
+        let mut found: Vec<&Chat> = self.chats.iter().filter(fits).take(FORWARD_CHOICES).collect();
+        if needle.chars().count() >= 2 && found.len() < FORWARD_CHOICES {
+            let loaded: HashSet<&str> = self.chats.iter().map(|c| c.guid.as_str()).collect();
+            let room = FORWARD_CHOICES - found.len();
+            found.extend(
+                self.index
+                    .iter()
+                    .filter(|c| !loaded.contains(c.guid.as_str()))
+                    .filter(fits)
+                    .take(room),
+            );
+        }
+        found
+    }
+
+    fn on_forwarding_key(&mut self, key: KeyEvent) {
+        let count = self.forward_choices().len();
+        let Some(forwarding) = &mut self.forwarding else { return };
+        match key.code {
+            KeyCode::Esc => self.forwarding = None,
+            KeyCode::Down | KeyCode::Tab if count > 0 => {
+                forwarding.index = (forwarding.index + 1).min(count - 1)
+            }
+            KeyCode::Up => forwarding.index = forwarding.index.saturating_sub(1),
+            KeyCode::Backspace => {
+                forwarding.typed.pop();
+                forwarding.index = 0;
+            }
+            KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                forwarding.typed.push(c);
+                forwarding.index = 0;
+            }
+            KeyCode::Enter => {
+                let index = forwarding.index.min(count.saturating_sub(1));
+                match self.forward_choices().get(index).map(|c| (*c).clone()) {
+                    Some(chat) => self.forward_to(chat),
+                    None => self.set_status("No conversation matches that".into()),
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Open the chosen conversation with what is being forwarded in its
+    /// message box, ready to go. Nothing is sent until Enter is pressed
+    /// there.
+    fn forward_to(&mut self, chat: Chat) {
+        let Some(forwarding) = self.forwarding.take() else { return };
+        let guid = chat.guid.clone();
+        let title = self.chat_title(&chat);
+        self.adopt_chat(chat);
+        self.cursor = Some(guid.clone());
+        self.open_cursor();
+        match forwarding.what {
+            Forwardable::Text(text) => {
+                // Anything already being written there stays, above it.
+                let typed = self.input.take();
+                self.input.set(match typed.trim().is_empty() {
+                    true => text,
+                    false => format!("{}\n{text}", typed.trim_end()),
+                });
+                self.set_status(format!("Forwarding to {title}: Enter sends it"));
+            }
+            Forwardable::File(attachment) => {
+                let Some(api) = self.api.clone() else { return };
+                self.set_status(format!("Getting {} to forward…", attachment.name()));
+                let tx = self.tx.clone();
+                tokio::spawn(async move {
+                    let result = files::local_copy(&api, &attachment, Some(&tx))
+                        .await
+                        .map_err(|e| format!("{e:#}"));
+                    let _ = tx.send(AppEvent::Forward { chat: guid, result });
+                });
+            }
+        }
     }
 
     // ----- the search layer ------------------------------------------------
@@ -1519,7 +1895,13 @@ impl App {
 
     /// Whether a chat's name, members or number match the search text.
     fn matches_search(&self, chat: &Chat) -> bool {
-        let needle = self.filter.trim().to_lowercase();
+        self.chat_matches(chat, &self.filter.trim().to_lowercase())
+    }
+
+    /// Whether a chat's name, members or number contain `needle`, which is
+    /// already in lower case.
+    fn chat_matches(&self, chat: &Chat, needle: &str) -> bool {
+        let needle = needle.to_string();
         if self.chat_title(chat).to_lowercase().contains(&needle) {
             return true;
         }
@@ -1690,7 +2072,11 @@ impl App {
     pub fn open_chat(&mut self, guid: &str) {
         // Wherever it was opened from (search, a notification's key), the
         // list shows where it lives: its folder, or the main list.
-        let home = self.folder_of(guid).map(str::to_string);
+        // A pinned one is at home in the main list too.
+        let home = self
+            .folder_of(guid)
+            .filter(|folder| !self.is_pinned(guid) || self.in_folder.as_deref() == Some(*folder))
+            .map(str::to_string);
         if self.in_folder != home && !self.headless {
             self.in_folder = home;
             self.list_top = 0;
@@ -2580,6 +2966,9 @@ impl App {
         self.convos.remove(guid);
         self.drafts.remove(guid);
         self.unread.remove(guid);
+        self.pinned_chats.retain(|c| c != guid);
+        self.muted.remove(guid);
+        self.marked_unread.remove(guid);
         if self.filed.remove(guid).is_some() {
             if let Some(conn) = &self.store {
                 let _ = crate::store::file(conn, guid, None);
@@ -3093,6 +3482,9 @@ impl App {
             return;
         }
         let chat_guid = message.chats.first().map(|c| c.guid.as_str());
+        if chat_guid.is_some_and(|g| self.is_muted(g)) {
+            return;
+        }
         let watching = self.window_focused && chat_guid.is_some() && chat_guid == self.open.as_deref();
         if watching {
             return;
@@ -3373,6 +3765,17 @@ impl App {
     pub fn on_event(&mut self, event: AppEvent) {
         match event {
             AppEvent::Index(chats) => {
+                // A pinned conversation older than the list reaches is
+                // still shown, at the top where it was put.
+                let missing: Vec<Chat> = chats
+                    .iter()
+                    .filter(|c| self.is_pinned(&c.guid) && !self.chats.iter().any(|known| known.guid == c.guid))
+                    .cloned()
+                    .collect();
+                if !missing.is_empty() {
+                    self.chats.extend(missing);
+                    self.sort_chats();
+                }
                 self.index.extend(chats);
                 if !self.filter.is_empty() {
                     self.refresh_search();
@@ -3721,7 +4124,11 @@ impl App {
             AppEvent::ReadStatus { chat, read } => {
                 let latest = self.chats.iter().find(|c| c.guid == chat).map(Chat::last_activity);
                 match (read, latest) {
-                    (true, Some(latest)) => self.read_elsewhere(&chat, latest),
+                    (true, Some(latest)) => {
+                        // Read just now on another device, mark or no mark.
+                        self.set_flag(&chat, MARKED_UNREAD, false);
+                        self.read_elsewhere(&chat, latest)
+                    }
                     (false, Some(_)) if self.open.as_deref() != Some(chat.as_str()) => {
                         self.seen.remove(&chat);
                         self.unread.insert(chat);
@@ -3882,6 +4289,30 @@ impl App {
                     self.input.insert_str(&text);
                 }
             }
+            AppEvent::Forward { chat, result } => match result {
+                Ok(path) => {
+                    let name = path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("The file")
+                        .to_string();
+                    if self.open.as_deref() == Some(chat.as_str()) {
+                        if !self.pending_files.contains(&path) {
+                            self.pending_files.push(path);
+                        }
+                        self.set_status(format!("{name} is attached: Enter sends it"));
+                    } else {
+                        // Gone elsewhere meanwhile: it waits in that
+                        // conversation's message box.
+                        let files = self.draft_files.entry(chat).or_default();
+                        if !files.contains(&path) {
+                            files.push(path);
+                        }
+                        self.set_status(format!("{name} is waiting in the conversation it is forwarded to"));
+                    }
+                }
+                Err(e) => self.set_status(format!("Couldn't get it to forward: {e}")),
+            },
             AppEvent::FileDone { guid, result } => {
                 self.downloading.remove(&guid);
                 match result {
@@ -4147,6 +4578,7 @@ impl App {
 
     fn toggle_stats(&mut self) {
         self.stats = !self.stats;
+        self.changes = false;
         if self.stats {
             self.cpu_percent = None;
             self.usage_at = None;
@@ -4173,6 +4605,10 @@ impl App {
             std::thread::spawn(crate::storage::trim);
         }
         self.sync_typing();
+        // The bar widget reads conversations too, which takes their marks.
+        if self.last_flags.elapsed() > Duration::from_secs(5) {
+            self.reload_flags();
+        }
         self.check_read_elsewhere();
         if self.stats {
             self.sample_usage();
@@ -4230,10 +4666,12 @@ impl App {
         let typing = self.focus == Focus::Compose
             || self.filtering
             || self.picking.is_some()
-            || self.filing.is_some();
+            || self.filing.is_some()
+            || self.forwarding.is_some();
         if key.code == KeyCode::F(1) || (key.code == KeyCode::Char('?') && !typing && !self.help) {
             self.help = !self.help;
             self.help_scroll = 0;
+            self.changes = false;
             return;
         }
         if ctrl && key.code == KeyCode::Char('y') {
@@ -4242,6 +4680,24 @@ impl App {
         // Stats: F2 anywhere, `i` wherever it would not be typed as text.
         if key.code == KeyCode::F(2) || (key.code == KeyCode::Char('i') && !typing && !self.help) {
             return self.toggle_stats();
+        }
+        // What's new: F3 anywhere, `w` wherever it would not be typed.
+        if key.code == KeyCode::F(3) || (key.code == KeyCode::Char('w') && !typing && !self.help) {
+            return self.toggle_changes();
+        }
+        if self.changes {
+            match key.code {
+                KeyCode::Esc | KeyCode::Char('q') | KeyCode::Enter => self.changes = false,
+                KeyCode::Down | KeyCode::Char('j') => self.changes_scroll += 1,
+                KeyCode::Up | KeyCode::Char('k') => {
+                    self.changes_scroll = self.changes_scroll.saturating_sub(1)
+                }
+                KeyCode::PageDown | KeyCode::Char(' ') => self.changes_scroll += 10,
+                KeyCode::PageUp => self.changes_scroll = self.changes_scroll.saturating_sub(10),
+                KeyCode::Home => self.changes_scroll = 0,
+                _ => {}
+            }
+            return;
         }
         if self.stats {
             if matches!(key.code, KeyCode::Esc | KeyCode::Char('q') | KeyCode::Enter) {
@@ -4273,6 +4729,9 @@ impl App {
         }
         if self.filing.is_some() {
             return self.on_filing_key(key);
+        }
+        if self.forwarding.is_some() {
+            return self.on_forwarding_key(key);
         }
         if self.unsending.is_some() {
             match key.code {
@@ -4347,6 +4806,9 @@ impl App {
                 // Capital D, so it is never hit by accident.
                 KeyCode::Char('D') => self.start_deleting(),
                 KeyCode::Char('f') => self.start_filing(),
+                KeyCode::Char('p') => self.toggle_pin(),
+                KeyCode::Char('m') => self.toggle_mute(),
+                KeyCode::Char('u') => self.toggle_unread(),
                 KeyCode::Char('h') | KeyCode::Left | KeyCode::Backspace if self.in_folder.is_some() => {
                     self.leave_folder()
                 }
@@ -4483,6 +4945,7 @@ impl App {
                 KeyCode::Char('R') | KeyCode::Char('a') => self.start_replying(),
                 KeyCode::Char('u') => self.start_unsending(),
                 KeyCode::Char('e') => self.start_editing(),
+                KeyCode::Char('f') => self.start_forwarding(),
                 KeyCode::Esc | KeyCode::Tab | KeyCode::Char('q') => self.focus = Focus::Compose,
                 _ => {}
             },
@@ -4617,6 +5080,15 @@ impl App {
             }
             return;
         }
+        if self.changes {
+            match mouse.kind {
+                MouseEventKind::ScrollDown => self.changes_scroll += 2,
+                MouseEventKind::ScrollUp => self.changes_scroll = self.changes_scroll.saturating_sub(2),
+                MouseEventKind::Down(_) => self.changes = false,
+                _ => {}
+            }
+            return;
+        }
         if self.help {
             match mouse.kind {
                 MouseEventKind::ScrollDown => self.help_scroll += 2,
@@ -4644,6 +5116,7 @@ impl App {
             || self.unsending.is_some()
             || self.reacting.is_some()
             || self.filing.is_some()
+            || self.forwarding.is_some()
         {
             return;
         }
@@ -5362,6 +5835,123 @@ mod tests {
         keys(&mut app, "f Enter");
         assert_eq!(app.in_folder, None, "the emptied folder is left");
         assert_eq!(list(&app), ["Maya Okafor", "Weekend Crew", "Sam Whitlock", "32665", "Dana Kessler"]);
+    }
+
+    #[test]
+    fn pinned_conversations_stay_at_the_top_in_the_order_pinned() {
+        let mut app = demo();
+        assert_eq!(list(&app), ["Maya Okafor", "Weekend Crew", "Sam Whitlock", "32665", "Dana Kessler"]);
+        keys(&mut app, "j j j j p");
+        assert_eq!(list(&app), ["Dana Kessler", "Maya Okafor", "Weekend Crew", "Sam Whitlock", "32665"]);
+        assert_eq!(app.cursor.as_deref(), Some(app.chats[4].guid.as_str()), "the cursor went with it");
+        keys(&mut app, "j j p");
+        assert_eq!(list(&app), ["Dana Kessler", "Weekend Crew", "Maya Okafor", "Sam Whitlock", "32665"]);
+        // Unpinned, it goes back to where its last message puts it.
+        keys(&mut app, "k p");
+        assert_eq!(list(&app), ["Weekend Crew", "Maya Okafor", "Sam Whitlock", "32665", "Dana Kessler"]);
+
+        // One in a folder, pinned, is at the top of the main list as well.
+        keys(&mut app, "k f C o d e s Enter");
+        assert_eq!(list(&app), ["Weekend Crew", "Maya Okafor", "Sam Whitlock", "[Codes]", "Dana Kessler"]);
+        keys(&mut app, "Enter p");
+        assert_eq!(list(&app), ["<back>", "32665"]);
+        keys(&mut app, "Left");
+        assert_eq!(list(&app), ["Weekend Crew", "32665", "Maya Okafor", "Sam Whitlock", "[Codes]", "Dana Kessler"]);
+        // Opening it from there stays in the main list.
+        keys(&mut app, "k k k Enter");
+        assert_eq!(app.in_folder, None);
+        let open = app.chats.iter().find(|c| Some(c.guid.as_str()) == app.open.as_deref()).unwrap();
+        assert_eq!(app.chat_title(open), "32665");
+
+        // A folder's row cannot be pinned.
+        keys(&mut app, "Esc j j j p");
+        assert_eq!(app.cursor.as_deref(), Some("folder:Codes"));
+        assert!(!app.is_pinned("folder:Codes"));
+    }
+
+    #[test]
+    fn a_muted_conversation_is_unread_but_not_counted() {
+        let mut app = demo();
+        let sam = app.chats[2].clone();
+        assert!(app.counts_unread(&sam), "Sam is the demo's unread conversation");
+        keys(&mut app, "j j m");
+        assert!(app.is_muted(&sam.guid));
+        assert!(app.is_unread(&sam) && !app.counts_unread(&sam));
+        // In a folder by itself, it does not make the folder unread.
+        keys(&mut app, "f Q u i e t Enter");
+        let folder = app.visible().into_iter().find(|c| c.guid == "folder:Quiet").unwrap().clone();
+        assert!(!app.is_unread(&folder));
+        keys(&mut app, "Enter m");
+        assert!(!app.is_muted(&sam.guid));
+        assert!(app.is_unread(&folder));
+    }
+
+    #[test]
+    fn marked_unread_lasts_until_it_is_read() {
+        let mut app = demo();
+        let crew = app.chats[1].clone();
+        assert!(!app.is_unread(&crew));
+        keys(&mut app, "j u");
+        assert!(app.is_unread(&crew) && app.counts_unread(&crew));
+        // Being told it was read before the mark does not take it away...
+        app.read_elsewhere(&crew.guid, crew.last_activity());
+        assert!(app.is_unread(&crew));
+        // ...but reading something newer than the mark on another device does.
+        app.read_elsewhere(&crew.guid, chrono::Utc::now().timestamp_millis() + 60_000);
+        assert!(!app.is_unread(&crew));
+        // And so does opening it.
+        keys(&mut app, "u");
+        assert!(app.is_unread(&crew));
+        keys(&mut app, "Enter");
+        assert!(!app.is_unread(&crew));
+        // On an unread one, u marks it read.
+        keys(&mut app, "Esc j u");
+        assert!(!app.is_unread(&app.chats[2].clone()));
+    }
+
+    #[test]
+    fn forwarding_puts_the_text_in_the_other_conversation_without_sending() {
+        let mut app = demo();
+        let maya = app.chats[0].guid.clone();
+        let message = app.convos[&maya]
+            .messages
+            .iter()
+            .find(|m| m.attachments.is_empty() && !m.body().is_empty())
+            .unwrap()
+            .clone();
+        keys(&mut app, "Enter");
+        app.focus = Focus::Browse;
+        app.selected = Some(format!("text:{}", message.guid));
+        keys(&mut app, "f");
+        assert!(app.forwarding.is_some());
+        assert!(app.forward_choices().iter().all(|c| c.guid != maya), "not back where it came from");
+        keys(&mut app, "s a m");
+        let sam = app.forward_choices()[0].guid.clone();
+        assert_eq!(app.chat_title(app.forward_choices()[0]), "Sam Whitlock");
+        let before = app.convos.get(&sam).map_or(0, |c| c.messages.len());
+        keys(&mut app, "Enter");
+        assert!(app.forwarding.is_none());
+        assert_eq!(app.open.as_deref(), Some(sam.as_str()));
+        assert!(app.focus == Focus::Compose);
+        assert_eq!(app.input.text(), message.body());
+        assert_eq!(app.convos[&sam].messages.len(), before, "nothing is sent until Enter");
+
+        // A file needs the server to fetch it: the demo says so instead.
+        let picture = app
+            .convos
+            .values()
+            .flat_map(|c| &c.messages)
+            .find(|m| !m.attachments.is_empty())
+            .cloned();
+        if let Some(picture) = picture {
+            let chat = app.chats.iter().find(|c| app.convos[&c.guid].messages.iter().any(|m| m.guid == picture.guid)).unwrap().guid.clone();
+            app.open_chat(&chat);
+            app.focus = Focus::Browse;
+            app.selected = Some(picture.attachments[0].guid.clone());
+            keys(&mut app, "f");
+            assert!(app.forwarding.is_none());
+            assert!(app.status().is_some_and(|s| s.contains("demo")));
+        }
     }
 
     #[test]

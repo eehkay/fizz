@@ -24,7 +24,7 @@ Item {
   property bool demo: false
   readonly property bool wanted: active && configured
 
-  readonly property var empty: ({ v: 2, demo: false, online: null, loading: true, error: null, unread: 0, chats: [], open: null })
+  readonly property var empty: ({ v: 3, demo: false, online: null, loading: true, error: null, unread: 0, chats: [], open: null })
   property var state: empty
   readonly property bool running: bridge.running
   // Why there is nothing to show, when the bridge is not running.
@@ -56,7 +56,7 @@ Item {
     var next
     try { next = JSON.parse(line) } catch (e) { return }
     if (!next || typeof next !== "object") return
-    if (next.v !== 2) {
+    if (next.v !== 3) {
       problem = "Fizz and this widget are different versions. Run `fizz widget install`, then `omarchy restart shell`."
       return
     }

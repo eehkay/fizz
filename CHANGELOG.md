@@ -1,0 +1,117 @@
+# What's new in Fizz
+
+Newest first. Press `w` in the app to read this there, or run
+`fizz changes`.
+
+## 0.9.0 — 2026-12-02
+
+- **Pin conversations.** Press `p` on a conversation in the chat list to
+  keep it at the top, in the order you pinned them. Pinned ones show `▴`
+  beside their time. `p` again unpins.
+- **Mute a conversation.** Press `m` in the chat list. A muted
+  conversation sends no notification or sound and is left out of the
+  unread count, the bar widget's included. Its unread dot turns grey
+  instead of going away. `m` again unmutes.
+- **Mark as unread.** Press `u` in the chat list to mark a conversation
+  unread, to come back to. It stays that way until you open it, or read
+  something newer in it on another device. On an unread conversation, `u`
+  marks it read. With the Private API helper connected, the Mac is told
+  too.
+- **Forward a message.** Select a message (`Tab`, then `↑` `↓`) and press
+  `f`. Type a name, press Enter, and that conversation opens with the
+  text, or the selected picture or file, in its message box. Nothing is
+  sent until you press Enter there.
+- **What's new, in the app.** Press `w` to read this list. After an
+  update, Fizz says so once at startup.
+- The bar widget shows pinned and muted conversations. Reinstall it with
+  `fizz widget install` if it says it is a different version.
+
+## 0.8.1 — 2026-11-29
+
+- Capital `C` now finds codes with no digits in them when the message
+  says what they are: "your code is: SPRINGVIP", "wifi password:
+  sunflower", "Confirmation: KXJPLM".
+
+## 0.8.0 — 2026-11-29
+
+- **Copy part of a message.** Select a message and press capital `C` to
+  copy just the useful piece: a one-time code, link, email address, phone
+  number or reference. If there are several, a list opens: press a row's
+  number, or `↑` `↓` and Enter.
+
+## 0.7.0 — 2026-11-28
+
+- **Voice messages play in place.** Select one and press Enter (or click
+  it); Enter or `Esc` stops it, and `o` opens it in another app. Needs
+  `mpv` or `ffmpeg`.
+- The bar widget shows your folders, and you can open one to see what is
+  in it.
+
+## 0.6.0 — 2026-11-23
+
+- **Folders.** Press `f` on a conversation in the chat list to put it in
+  a folder: type a name to make a new one or find an existing one. A
+  folder is one row in the list; Enter opens it, and Left or Backspace
+  goes back out.
+- **Conversations open at once.** Fizz keeps messages on this computer
+  and shows them straight away, then checks with the server.
+- Unread marks follow your other devices: read a conversation on your
+  phone and it stops being unread here too, usually within seconds.
+- The message box no longer guesses whether the next message goes as
+  iMessage or text; it says what the last one went as.
+- Text goes through the Private API helper whenever it is connected
+  (`send_method = "auto"`), and by AppleScript when it is not.
+- Many smaller fixes from a review of the whole program.
+
+## 0.5.0 — 2026-11-21
+
+- **Opens instantly.** Fizz shows the chat list and recent conversations
+  from last time while it reconnects.
+- **Bar widget for Omarchy.** `fizz widget install` adds an icon with
+  your unread count, and a panel for reading and replying.
+  `fizz widget install --demo` tries it with made-up conversations.
+- **Search shows where words appear.** Between conversations found by
+  name and the messages themselves, search lists the conversations the
+  words appear in, with how many times. `Tab` jumps between sections.
+- `fizz setup` shows the password as dots, tests the details before
+  saving them, and says which one was wrong.
+- Size limits for each cache (pictures, files and search text), set with
+  `fizz config`. `fizz storage` shows what each uses.
+
+## 0.4.0 — 2026-11-20
+
+- **GIFs play** in the conversation.
+- The arrow keys move through the message you are writing
+  (`Ctrl+←` `→` by word); with the box empty, `↑` `↓` scroll the
+  conversation.
+
+## 0.3.0 — 2026-11-20
+
+- **Blue and green bubbles.** iMessage is blue, SMS and RCS are green, and
+  the message box says which way a conversation goes.
+
+## 0.2.0 — 2026-11-19
+
+- **One-time codes.** Codes in incoming messages are spotted and shown in
+  the status bar; `Ctrl+Y` copies the latest one.
+- **Search message text.** Press `/`, then `Ctrl+B` to download your
+  history's text for word search. Enter on a result jumps to that message.
+- **Prebuilt downloads.** `sh install.sh` installs Fizz without Rust, and
+  `fizz update` keeps it current.
+- **Replies, edits and unsends.** Select a message with `Tab`: `R` replies
+  to it, `e` edits one of yours, `u` unsends it (these need the Private
+  API helper).
+- **Group conversations.** Capital `G` starts one; typing indicators show
+  both ways.
+- **Delete a conversation** with capital `D` in the chat list (it asks
+  first).
+- **Failed sends** can be tried again with `Ctrl+R`.
+- **Stats.** `i` or `F2` shows latency, connection, CPU and memory, and
+  details of the selected message.
+- **Update banner.** Fizz says when a new version is out.
+
+## 0.1.0 — 2026-11-19
+
+- The first release: the chat list, conversations with pictures, sending
+  text and files, tapbacks (`r` on a selected message), search with `/`,
+  notifications, and colours that follow the Omarchy theme.

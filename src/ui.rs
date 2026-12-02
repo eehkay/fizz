@@ -200,6 +200,9 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     if app.help {
         draw_help(frame, app, main);
     }
+    if app.changes {
+        draw_changes(frame, app, main);
+    }
     if app.stats {
         draw_stats(frame, app, main);
     }
@@ -255,6 +258,76 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     if app.filing.is_some() {
         draw_filing(frame, app, main);
     }
+    if app.forwarding.is_some() {
+        draw_forwarding(frame, app, main);
+    }
+}
+
+/// The forward chooser: a box to type in, and the conversations it could
+/// mean.
+fn draw_forwarding(frame: &mut Frame, app: &mut App, main: Rect) {
+    use crate::app::Forwardable;
+    let Some(forwarding) = &app.forwarding else { return };
+    let theme = app.theme.clone();
+    let what = match &forwarding.what {
+        Forwardable::Text(text) => format!("“{}”", text.split_whitespace().collect::<Vec<_>>().join(" ")),
+        Forwardable::File(attachment) => attachment.name().to_string(),
+    };
+    let choices = app.forward_choices();
+    let chosen = forwarding.index.min(choices.len().saturating_sub(1));
+    let w = main.width.saturating_sub(4).min(56);
+    let inner_w = usize::from(w.saturating_sub(6));
+
+    let mut lines = vec![
+        Line::styled(truncate(&what, inner_w), Style::new().fg(theme.muted)),
+        Line::default(),
+        match forwarding.typed.is_empty() {
+            true => Line::from(vec![
+                Span::styled("› ▏", Style::new().fg(theme.accent)),
+                Span::styled("type a name to find the conversation", Style::new().fg(theme.muted)),
+            ]),
+            false => Line::from(vec![
+                Span::styled("› ", Style::new().fg(theme.accent)),
+                Span::styled(
+                    forwarding.typed.clone(),
+                    Style::new().fg(theme.bright).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled("▏", Style::new().fg(theme.accent)),
+            ]),
+        },
+        Line::default(),
+    ];
+    if choices.is_empty() {
+        lines.push(Line::styled("No conversation matches that.", Style::new().fg(theme.muted)));
+    }
+    for (i, chat) in choices.iter().enumerate() {
+        let on = i == chosen;
+        let text = truncate(&app.chat_title(chat), inner_w.saturating_sub(2));
+        let gap = inner_w.saturating_sub(2 + width(&text));
+        let style = match on {
+            true => Style::new().fg(theme.bright).bg(theme.surface).add_modifier(Modifier::BOLD),
+            false => Style::new().fg(theme.text),
+        };
+        lines.push(Line::from(vec![
+            Span::styled(if on { "▌ " } else { "  " }, Style::new().fg(theme.accent)),
+            Span::styled(format!("{text}{}", pad(gap)), style),
+        ]));
+    }
+    let h = (lines.len() as u16 + 4).min(main.height);
+    let popup = Rect::new(
+        main.x + main.width.saturating_sub(w) / 2,
+        main.y + main.height.saturating_sub(h) / 2,
+        w.min(main.width),
+        h,
+    );
+    frame.render_widget(Clear, popup);
+    let block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(Style::new().fg(theme.accent))
+        .title(Span::styled(" Forward to ", Style::new().fg(theme.accent).add_modifier(Modifier::BOLD)));
+    let inner = block.inner(popup).inner(ratatui::layout::Margin::new(2, 1));
+    frame.render_widget(block, popup);
+    frame.render_widget(Paragraph::new(lines), inner);
 }
 
 /// The folder chooser: a box to type in, and the folders it could mean.
@@ -1042,6 +1115,9 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
             ("Enter", "Open the conversation and start typing"),
             ("n", "New conversation: type a name, number or email"),
             ("f", "Folder: put the conversation in a folder (type a name for a new one), or take it out"),
+            ("p", "Pin the conversation to the top of the list, or unpin it"),
+            ("m", "Mute: no notifications, and left out of the unread count; m again unmutes"),
+            ("u", "Mark unread, to come back to; on an unread one, mark it read"),
             ("←  Backspace", "Out of a folder, back to all conversations"),
             ("D", "Delete the conversation everywhere (capital D; asks first)"),
             ("/", "Search: conversations and contacts by name or number, and messages by their words; Tab jumps between the sections"),
@@ -1081,6 +1157,7 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
             ("r", "React: pick a tapback (needs the server's Private API helper)"),
             ("e", "Edit a message you sent (within about 15 minutes)"),
             ("u", "Unsend a message you sent (within about 2 minutes)"),
+            ("f", "Forward: pick a conversation, and the text or the selected picture or file goes in its message box, ready to send"),
             ("Esc", "Back to typing"),
         ],
     ),
@@ -1098,6 +1175,7 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
         &[
             ("?  or  F1", "This help (F1 while typing)"),
             ("i  or  F2", "Stats: latency, connection, CPU and memory, and details of the selected message"),
+            ("w  or  F3", "What's new: the changes in each version, and how to use them"),
             ("Ctrl+Y", "Copy the latest one-time code that arrived"),
             ("Ctrl+C", "Quit"),
         ],
@@ -1192,6 +1270,118 @@ fn draw_help(frame: &mut Frame, app: &mut App, area: Rect) {
     } else {
         " esc close "
     };
+    let foot = Span::styled(foot, Style::new().fg(theme.muted));
+    let fw = foot.width() as u16;
+    if popup.width > fw + 4 {
+        let spot = Rect::new(popup.right() - fw - 2, popup.bottom() - 1, fw, 1);
+        frame.render_widget(foot, spot);
+    }
+}
+
+/// A change from the changelog as styled words: `**bold**` in bright bold,
+/// `code` in the accent colour, the rest plain. Each word keeps the space
+/// that followed it, so wrapping can split between them.
+fn change_words(text: &str, theme: &Theme) -> Vec<(String, Style)> {
+    let plain = Style::new().fg(theme.text);
+    let bold = Style::new().fg(theme.bright).add_modifier(Modifier::BOLD);
+    let code = Style::new().fg(theme.accent);
+    let mut words = Vec::new();
+    let (mut in_bold, mut in_code) = (false, false);
+    let mut word = String::new();
+    let style = |in_bold: bool, in_code: bool| match (in_code, in_bold) {
+        (true, _) => code,
+        (false, true) => bold,
+        _ => plain,
+    };
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '*' if !in_code && chars.peek() == Some(&'*') => {
+                chars.next();
+                if !word.is_empty() {
+                    words.push((std::mem::take(&mut word), style(in_bold, in_code)));
+                }
+                in_bold = !in_bold;
+            }
+            '`' => {
+                if !word.is_empty() {
+                    words.push((std::mem::take(&mut word), style(in_bold, in_code)));
+                }
+                in_code = !in_code;
+            }
+            ' ' => {
+                word.push(' ');
+                words.push((std::mem::take(&mut word), style(in_bold, in_code)));
+            }
+            c => word.push(c),
+        }
+    }
+    if !word.is_empty() {
+        words.push((word, style(in_bold, in_code)));
+    }
+    words
+}
+
+/// The what's-new screen: every version's changes, newest first.
+fn draw_changes(frame: &mut Frame, app: &mut App, area: Rect) {
+    let theme = app.theme.clone();
+    let w = area.width.saturating_sub(4).min(84);
+    let text_w = usize::from(w.saturating_sub(6)).max(20);
+    let mut lines: Vec<Line> = Vec::new();
+    let sections = crate::changes::sections();
+    // A build with unreleased changes is past every numbered version.
+    let unreleased = sections.iter().any(|s| s.version.is_none());
+    for section in sections {
+        if !lines.is_empty() {
+            lines.push(Line::default());
+        }
+        let title = match &section.version {
+            Some(_) => section.title.clone(),
+            None => format!("{} (in this build, not yet released)", section.title),
+        };
+        let current = !unreleased && section.version.as_deref() == Some(env!("CARGO_PKG_VERSION"));
+        let mut heading = vec![Span::styled(title, Style::new().fg(theme.accent).add_modifier(Modifier::BOLD))];
+        if current {
+            heading.push(Span::styled("  ← you have this", Style::new().fg(theme.muted)));
+        }
+        lines.push(Line::from(heading));
+        for item in &section.items {
+            // Wrap word by word, keeping each word's style; later lines
+            // hang under the first.
+            let mut spans = vec![Span::styled("• ", Style::new().fg(theme.accent))];
+            let mut used = 2;
+            for (word, style) in change_words(item, &theme) {
+                let wide = width(word.trim_end());
+                if used + wide > text_w && used > 2 {
+                    lines.push(Line::from(std::mem::take(&mut spans)));
+                    spans.push(Span::raw("  "));
+                    used = 2;
+                }
+                used += width(&word);
+                spans.push(Span::styled(word, style));
+            }
+            lines.push(Line::from(spans));
+        }
+    }
+    let content = lines.len() as u16;
+    let h = (content + 4).min(area.height.saturating_sub(2)).max(5);
+    let popup = Rect::new(
+        area.x + area.width.saturating_sub(w) / 2,
+        area.y + area.height.saturating_sub(h) / 2,
+        w.min(area.width),
+        h.min(area.height),
+    );
+    frame.render_widget(Clear, popup);
+    let block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(Style::new().fg(theme.accent))
+        .title(Span::styled(" What's new in Fizz ", Style::new().fg(theme.accent).add_modifier(Modifier::BOLD)));
+    let inner = block.inner(popup).inner(ratatui::layout::Margin::new(2, 1));
+    frame.render_widget(block, popup);
+    let max_scroll = content.saturating_sub(inner.height);
+    app.changes_scroll = app.changes_scroll.min(max_scroll);
+    frame.render_widget(Paragraph::new(lines).scroll((app.changes_scroll, 0)), inner);
+    let foot = if max_scroll > 0 { " ↑↓ scroll · esc close " } else { " esc close " };
     let foot = Span::styled(foot, Style::new().fg(theme.muted));
     let fw = foot.width() as u16;
     if popup.width > fw + 4 {
@@ -1355,6 +1545,9 @@ fn draw_picker(frame: &mut Frame, app: &mut App, inner: Rect) {
 fn chat_row(app: &App, chat: &Chat, w: usize, cursor: bool, open: bool) -> [Line<'static>; 2] {
     let theme = &app.theme;
     let unread = app.is_unread(chat);
+    // A muted conversation is drawn quieter: its unread dot in grey, its
+    // name never bold for being unread.
+    let muted = app.is_muted(&chat.guid);
     let bg = if open { theme.surface } else { Color::Reset };
     let base = Style::new().bg(bg);
 
@@ -1362,13 +1555,22 @@ fn chat_row(app: &App, chat: &Chat, w: usize, cursor: bool, open: bool) -> [Line
         if cursor { "▌" } else { " " },
         base.fg(theme.accent),
     );
-    let dot = Span::styled(if unread { "● " } else { "  " }, base.fg(theme.accent));
+    let dot = Span::styled(
+        if unread { "● " } else { "  " },
+        base.fg(if muted { theme.muted } else { theme.accent }),
+    );
 
     let stamp = chat
         .last_message
         .as_ref()
         .map(|m| list_stamp(m.date_created))
         .unwrap_or_default();
+    // A pinned conversation says so beside its time.
+    let stamp = match app.is_pinned(&chat.guid) {
+        true if stamp.is_empty() => "▴".to_string(),
+        true => format!("▴ {stamp}"),
+        false => stamp,
+    };
     let room = w.saturating_sub(3 + width(&stamp) + 2);
     let folder = chat.guid.strip_prefix(crate::app::FOLDER);
     let back = chat.guid == crate::app::BACK;
@@ -1379,8 +1581,10 @@ fn chat_row(app: &App, chat: &Chat, w: usize, cursor: bool, open: bool) -> [Line
     };
     let title = truncate(&name, room);
     let gap = w.saturating_sub(3 + width(&title) + width(&stamp) + 1);
-    let title_style = if unread || open {
+    let title_style = if (unread && !muted) || open {
         base.fg(theme.bright).add_modifier(Modifier::BOLD)
+    } else if muted {
+        base.fg(theme.muted)
     } else {
         base.fg(theme.text)
     };
@@ -1400,7 +1604,7 @@ fn chat_row(app: &App, chat: &Chat, w: usize, cursor: bool, open: bool) -> [Line
         _ if folder.is_some() => {
             let folder = folder.unwrap_or_default();
             let all = app.folder_members(folder).count();
-            let unread = app.folder_members(folder).filter(|c| app.is_unread(c)).count();
+            let unread = app.folder_members(folder).filter(|c| app.counts_unread(c)).count();
             let what = if all == 1 { "conversation" } else { "conversations" };
             match unread {
                 0 => format!("{all} {what}"),
@@ -2323,12 +2527,16 @@ fn draw_status(frame: &mut Frame, app: &App, area: Rect) {
         &[("esc", "close stats")]
     } else if app.help {
         &[("esc", "close help")]
+    } else if app.changes {
+        &[("↑↓", "scroll"), ("esc", "close")]
     } else if app.filtering && !crate::index::enabled() {
         &[("type", "search"), ("↑↓", "move"), ("⏎", "open"), ("^B", "search message text too"), ("esc", "close")]
     } else if app.filtering {
         &[("type", "search"), ("↑↓", "move"), ("tab", "next section"), ("⏎", "open"), ("^U", "clear"), ("esc", "close")]
     } else if app.deleting.is_some() {
         &[("D", "delete for good"), ("any other key", "cancel")]
+    } else if app.forwarding.is_some() {
+        &[("type", "a name"), ("↑↓", "choose"), ("⏎", "forward there"), ("esc", "cancel")]
     } else if app.filing.is_some() {
         &[("type", "a folder's name"), ("↑↓", "choose"), ("⏎", "move it there"), ("esc", "cancel")]
     } else if app.unsending.is_some() {
@@ -2346,9 +2554,9 @@ fn draw_status(frame: &mut Frame, app: &App, area: Rect) {
     } else if app.picking.is_some() {
         &[("type", "name or number"), ("↑↓", "choose"), ("tab", "add another"), ("⏎", "start"), ("esc", "cancel")]
     } else if app.focus == Focus::List && app.in_folder.is_some() {
-        &[("↑↓", "move"), ("⏎", "open"), ("←", "all conversations"), ("f", "move to a folder"), ("/", "search"), ("?", "help")]
+        &[("↑↓", "move"), ("⏎", "open"), ("←", "all conversations"), ("f", "folder"), ("p", "pin"), ("m", "mute"), ("u", "unread"), ("?", "help")]
     } else if app.focus == Focus::List {
-        &[("↑↓", "move"), ("⏎", "open"), ("n", "new"), ("G", "new group"), ("f", "folder"), ("/", "search"), ("?", "help"), ("q", "quit")]
+        &[("↑↓", "move"), ("⏎", "open"), ("n", "new"), ("f", "folder"), ("p", "pin"), ("m", "mute"), ("u", "unread"), ("/", "search"), ("?", "help")]
     } else if app.focus == Focus::Browse && app.selected_failed() {
         &[("⏎", "try again"), ("x", "discard"), ("esc", "back")]
     } else if app.focus == Focus::Browse
@@ -2359,15 +2567,15 @@ fn draw_status(frame: &mut Frame, app: &App, area: Rect) {
         // Someone else's message with a link, a number or the like in it:
         // say that C copies just that, in the room edit and unsend (which
         // are for your own messages) would have taken.
-        &[("↑↓", "select"), ("R", "reply"), ("r", "react"), ("c", "copy"), ("C", "copy a part"), ("?", "help")]
+        &[("↑↓", "select"), ("R", "reply"), ("r", "react"), ("c", "copy"), ("C", "copy a part"), ("f", "forward"), ("?", "help")]
     } else if app.focus == Focus::Browse && app.selected_text().is_some() {
-        &[("↑↓", "select"), ("R", "reply"), ("r", "react"), ("c", "copy"), ("e", "edit"), ("u", "unsend"), ("?", "help")]
+        &[("↑↓", "select"), ("R", "reply"), ("r", "react"), ("c", "copy"), ("e", "edit"), ("u", "unsend"), ("f", "forward"), ("?", "help")]
     } else if app.focus == Focus::Browse && app.selected_playing() {
         &[("⏎", "stop"), ("↑↓", "select"), ("s", "save"), ("R", "reply"), ("r", "react"), ("?", "help")]
     } else if app.focus == Focus::Browse && app.selected_audio() {
-        &[("↑↓", "select"), ("⏎", "play"), ("o", "open"), ("s", "save"), ("R", "reply"), ("r", "react"), ("?", "help")]
+        &[("↑↓", "select"), ("⏎", "play"), ("o", "open"), ("s", "save"), ("R", "reply"), ("r", "react"), ("f", "forward"), ("?", "help")]
     } else if app.focus == Focus::Browse {
-        &[("↑↓", "select"), ("⏎", "open"), ("s", "save"), ("R", "reply"), ("r", "react"), ("?", "help")]
+        &[("↑↓", "select"), ("⏎", "open"), ("s", "save"), ("R", "reply"), ("r", "react"), ("f", "forward"), ("?", "help")]
     } else if !app.emoji_matches().is_empty() {
         &[("↑↓", "choose"), ("tab", "insert"), ("esc", "dismiss")]
     } else if !app.pending_files.is_empty() {

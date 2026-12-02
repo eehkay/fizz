@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use crate::model::Message;
 
 /// Bumped whenever the tables change; `migrate` brings older files up.
-const SCHEMA_VERSION: i64 = 3;
+const SCHEMA_VERSION: i64 = 4;
 
 pub fn folder() -> PathBuf {
     dirs::data_local_dir()
@@ -159,6 +159,26 @@ fn migrate(conn: &Connection) -> Result<()> {
         )
         .context("couldn't upgrade Fizz's database")?;
     }
+    if version < 4 {
+        conn.execute_batch(
+            r#"
+            BEGIN;
+            -- Marks on a conversation that only Fizz keeps: 'pinned' (to
+            -- the top of the list), 'muted' (no notifications, left out of
+            -- the unread count) and 'unread' (marked unread by hand). `at`
+            -- is when it was set, which orders the pins.
+            CREATE TABLE flags (
+                chat TEXT NOT NULL,
+                flag TEXT NOT NULL,
+                at   INTEGER NOT NULL,
+                PRIMARY KEY (chat, flag)
+            );
+            PRAGMA user_version = 4;
+            COMMIT;
+            "#,
+        )
+        .context("couldn't upgrade Fizz's database")?;
+    }
     Ok(())
 }
 
@@ -227,6 +247,32 @@ pub fn file(conn: &Connection, chat: &str, folder: Option<&str>) -> Result<()> {
             params![chat, folder],
         )?,
         None => conn.execute("DELETE FROM filed WHERE chat = ?1", [chat])?,
+    };
+    Ok(())
+}
+
+// ----- pins, mutes and marked unread -----------------------------------
+
+/// Every mark on every conversation, as (chat, flag, when it was set).
+pub fn flags(conn: &Connection) -> Vec<(String, String, i64)> {
+    let Ok(mut statement) = conn.prepare("SELECT chat, flag, at FROM flags ORDER BY at") else {
+        return Vec::new();
+    };
+    statement
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+        .map(|rows| rows.flatten().collect())
+        .unwrap_or_default()
+}
+
+/// Set a mark on a conversation (with when), or with `None` take it off.
+pub fn set_flag(conn: &Connection, chat: &str, flag: &str, at: Option<i64>) -> Result<()> {
+    match at {
+        Some(at) => conn.execute(
+            "INSERT INTO flags(chat, flag, at) VALUES (?1, ?2, ?3)
+             ON CONFLICT(chat, flag) DO UPDATE SET at = excluded.at",
+            params![chat, flag, at],
+        )?,
+        None => conn.execute("DELETE FROM flags WHERE chat = ?1 AND flag = ?2", params![chat, flag])?,
     };
     Ok(())
 }
@@ -861,6 +907,7 @@ pub fn page(conn: &Connection, chat: &str, before: Option<i64>, limit: usize) ->
 
 /// A conversation was deleted: remove its messages, text and all.
 pub fn forget_chat(conn: &Connection, chat: &str) {
+    let _ = conn.execute("DELETE FROM flags WHERE chat = ?1", [chat]);
     let _ = conn.execute(
         "DELETE FROM messages WHERE chat = (SELECT id FROM chats WHERE guid = ?1)",
         [chat],
@@ -1214,6 +1261,21 @@ mod tests {
         let conn = Connection::open_in_memory().unwrap();
         migrate(&conn).unwrap();
         conn
+    }
+
+    #[test]
+    fn flags_are_set_ordered_and_taken_off() {
+        let conn = memory();
+        set_flag(&conn, "b", "pinned", Some(20)).unwrap();
+        set_flag(&conn, "a", "pinned", Some(10)).unwrap();
+        set_flag(&conn, "a", "muted", Some(30)).unwrap();
+        let all = flags(&conn);
+        let pins: Vec<&str> = all.iter().filter(|f| f.1 == "pinned").map(|f| f.0.as_str()).collect();
+        assert_eq!(pins, ["a", "b"], "oldest pin first");
+        set_flag(&conn, "a", "muted", None).unwrap();
+        assert_eq!(flags(&conn).len(), 2);
+        forget_chat(&conn, "b");
+        assert_eq!(flags(&conn), [("a".to_string(), "pinned".to_string(), 10)]);
     }
 
     fn row<'a>(guid: &'a str, chat: &'a str, date: i64, text: &'a str) -> Row<'a> {

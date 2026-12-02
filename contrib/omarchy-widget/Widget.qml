@@ -342,6 +342,8 @@ Panel {
               required property int index
               readonly property bool current: root.cursor === index
               readonly property bool isFolder: !!modelData.folder
+              // Unread and not muted: a muted conversation stays quiet.
+              readonly property bool loud: modelData.unread === true && modelData.muted !== true
               Layout.fillWidth: true
               implicitHeight: rowBody.implicitHeight + Style.space(10)
 
@@ -365,7 +367,8 @@ Panel {
                   width: Style.space(7)
                   height: width
                   radius: width / 2
-                  color: chatRow.modelData.unread ? root.accent : "transparent"
+                  color: chatRow.modelData.unread ? (chatRow.loud ? root.accent : root.ink) : "transparent"
+                  opacity: chatRow.loud ? 1 : 0.4
                 }
                 ColumnLayout {
                   Layout.fillWidth: true
@@ -377,8 +380,8 @@ Panel {
                       visible: chatRow.isFolder
                       textFormat: Text.PlainText
                       text: "󰉋"
-                      color: chatRow.modelData.unread ? root.accent : root.ink
-                      opacity: chatRow.modelData.unread ? 1 : 0.7
+                      color: chatRow.loud ? root.accent : root.ink
+                      opacity: chatRow.loud ? 1 : 0.7
                       font.family: Style.font.family
                       font.pixelSize: Style.font.body
                     }
@@ -387,16 +390,35 @@ Panel {
                       textFormat: Text.PlainText
                       text: chatRow.modelData.title || ""
                       color: root.ink
+                      opacity: chatRow.modelData.muted === true ? 0.6 : 1
                       font.family: Style.font.family
                       font.pixelSize: Style.font.body
-                      font.bold: chatRow.modelData.unread === true
+                      font.bold: chatRow.loud
                       elide: Text.ElideRight
+                    }
+                    Text {
+                      visible: chatRow.modelData.muted === true
+                      textFormat: Text.PlainText
+                      text: "󰂛"
+                      color: root.ink
+                      opacity: 0.5
+                      font.family: Style.font.family
+                      font.pixelSize: Style.font.caption
+                    }
+                    Text {
+                      visible: chatRow.modelData.pinned === true
+                      textFormat: Text.PlainText
+                      text: "󰐃"
+                      color: root.ink
+                      opacity: 0.5
+                      font.family: Style.font.family
+                      font.pixelSize: Style.font.caption
                     }
                     Text {
                       textFormat: Text.PlainText
                       text: root.when(chatRow.modelData.time)
-                      color: chatRow.modelData.unread ? root.accent : root.ink
-                      opacity: chatRow.modelData.unread ? 1 : 0.5
+                      color: chatRow.loud ? root.accent : root.ink
+                      opacity: chatRow.loud ? 1 : 0.5
                       font.family: Style.font.family
                       font.pixelSize: Style.font.caption
                     }
@@ -407,7 +429,7 @@ Panel {
                     text: chatRow.isFolder ? root.folderSummary(chatRow.modelData)
                       : (chatRow.modelData.from_me ? "You: " : "") + (chatRow.modelData.preview || "")
                     color: root.ink
-                    opacity: chatRow.modelData.unread ? 0.9 : 0.6
+                    opacity: chatRow.loud ? 0.9 : 0.6
                     font.family: Style.font.family
                     font.pixelSize: Style.font.bodySmall
                     elide: Text.ElideRight
