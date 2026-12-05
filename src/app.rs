@@ -3044,6 +3044,12 @@ impl App {
             self.set_status("Only a message's text can be edited".into());
             return;
         }
+        if self.info.as_ref().is_some_and(ServerInfo::edit_is_broken) {
+            self.set_status(
+                "Editing crashes Messages on macOS 26 with this BlueBubbles Server; edit it on your phone".into(),
+            );
+            return;
+        }
         let draft = self.input.take();
         self.input.set(body);
         self.editing = Some((guid, part, draft));
@@ -3834,6 +3840,11 @@ impl App {
                 text,
                 result,
             } => match result {
+                // The server can answer an edit with the message as it was,
+                // when Messages never made it: say so rather than show it.
+                Ok(updated) if text.is_some() && updated.date_edited.is_none() => self.set_status(
+                    "The server answered, but Messages on the Mac didn't make the edit".into(),
+                ),
                 Ok(mut updated) => {
                     // Make sure the change shows even if the reply lags it.
                     let now = chrono::Utc::now().timestamp_millis();
@@ -5275,6 +5286,39 @@ mod tests {
         key(&mut app, KeyCode::Char('C'));
         assert!(app.copying.is_none());
         assert!(app.status.as_ref().is_some_and(|(s, _)| s.contains("Nothing to pick out")));
+    }
+
+    #[test]
+    fn editing_is_refused_where_it_would_crash_messages() {
+        let mut app = demo();
+        app.info = Some(ServerInfo {
+            server_version: Some("1.9.12".into()),
+            os_version: Some("26.3.1".into()),
+            ..Default::default()
+        });
+        select_own_message(&mut app);
+        app.start_editing();
+        assert!(app.editing.is_none());
+        assert!(app.status.as_ref().is_some_and(|s| s.0.contains("macOS 26")));
+    }
+
+    #[test]
+    fn an_edit_the_server_did_not_make_is_not_shown() {
+        let mut app = demo();
+        let chat = app.open.clone().unwrap();
+        let guid = select_own_message(&mut app);
+        let original = app.selected_message().unwrap().0.clone();
+        // The server answers with the message unchanged: no edit date.
+        app.on_event(AppEvent::Changed {
+            chat: chat.clone(),
+            what: "edit",
+            text: Some("something new".into()),
+            result: Ok(original.clone()),
+        });
+        let now = app.convos[&chat].messages.iter().find(|m| m.guid == guid).unwrap();
+        assert_eq!(now.body(), original.body());
+        assert!(now.date_edited.is_none());
+        assert!(app.status.as_ref().is_some_and(|s| s.0.contains("didn't make the edit")));
     }
 
     #[test]

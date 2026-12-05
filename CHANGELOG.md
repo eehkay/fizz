@@ -13,6 +13,11 @@ Newest first. Press `w` in the app to read this there, or run
   lines as you type, then scrolls. `Shift+Enter` starts a new line;
   `Enter` still sends. Reinstall the widget with `fizz widget install`
   to get both.
+- **Editing is held back where it can't work.** On a Mac with macOS 26,
+  BlueBubbles Server 1.x can't edit messages: Messages on the Mac quits
+  instead, and nobody sees the change. There `e` now says so, and you
+  can edit the message from your phone. An edit the server answers
+  without making no longer shows as edited.
 
 ## 0.9.0 — 2026-12-02
 

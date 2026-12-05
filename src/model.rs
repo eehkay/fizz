@@ -426,6 +426,22 @@ pub struct ServerInfo {
     pub helper_connected: bool,
 }
 
+impl ServerInfo {
+    /// Whether asking this server to edit a message would crash Messages
+    /// on the Mac instead. The helper in BlueBubbles Server 1.x calls a
+    /// method macOS 26 no longer has, so Messages quits, nothing is
+    /// edited, and the server still answers as if it was
+    /// (BlueBubblesApp/bluebubbles-server#898). Version 2 is to fix it.
+    pub fn edit_is_broken(&self) -> bool {
+        let major = |v: &Option<String>| {
+            v.as_deref()
+                .and_then(|v| v.trim().trim_start_matches('v').split('.').next()?.parse::<u32>().ok())
+        };
+        matches!(major(&self.os_version), Some(os) if os >= 26)
+            && matches!(major(&self.server_version), Some(1))
+    }
+}
+
 /// A typed or stored address in the form the server expects to send to,
 /// using the country code from the settings for numbers typed without one.
 pub fn sendable_address(addr: &str) -> String {
@@ -476,6 +492,20 @@ pub fn normalize_address(addr: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn editing_is_broken_on_macos_26_with_server_1() {
+        let info = |server: &str, os: &str| super::ServerInfo {
+            server_version: Some(server.into()),
+            os_version: Some(os.into()),
+            ..Default::default()
+        };
+        assert!(info("1.9.12", "26.3.1").edit_is_broken());
+        assert!(info("1.9.9", "26.0").edit_is_broken());
+        assert!(!info("1.9.12", "15.6").edit_is_broken());
+        assert!(!info("2.0.0", "26.3.1").edit_is_broken());
+        assert!(!super::ServerInfo::default().edit_is_broken());
+    }
+
     use super::*;
     use serde_json::json;
 
