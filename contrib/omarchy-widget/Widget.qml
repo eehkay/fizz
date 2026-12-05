@@ -1,6 +1,8 @@
 import QtQuick
+import QtQuick.Controls as Controls
 import QtQuick.Layouts
 import Quickshell
+import Quickshell.Io
 import qs.Commons
 import qs.Commons as Commons
 import qs.Ui
@@ -74,6 +76,7 @@ Panel {
 
   function showChat(id) {
     if (!service || !id) return
+    picking = false
     chatId = id
     view = "chat"
     service.openChat(id)
@@ -85,6 +88,7 @@ Panel {
 
   function showList() {
     if (service && view === "chat") service.closeChat()
+    picking = false
     var from = chatId
     view = "list"
     chatId = ""
@@ -113,9 +117,10 @@ Panel {
     for (var i = 0; i < chats.length; i++) if (chats[i].id === from) cursor = i
   }
 
-  // Esc: out of the conversation, then out of the folder, then closed.
+  // Esc: out of the emoji picker, the conversation, the folder, then closed.
   function back() {
-    if (view === "chat") showList()
+    if (picking) closePicker()
+    else if (view === "chat") showList()
     else if (folder) leaveFolder()
     else close()
   }
@@ -134,6 +139,101 @@ Panel {
     var count = Number(f.count) || 0
     var unread = Number(f.unread) || 0
     return count + (count === 1 ? " conversation" : " conversations") + (unread > 0 ? " · " + unread + " unread" : "")
+  }
+
+  // ---------- Emoji ----------
+  // What the picker shows before anything is typed: the ones people send
+  // most, behind any picked since the shell started. Typing searches the
+  // shell's own emoji list, or these when there is none.
+  readonly property var favourites: [
+    { e: "😂", k: "joy laugh tears lol" }, { e: "❤️", k: "red heart love" },
+    { e: "👍", k: "thumbs up yes ok like" }, { e: "😊", k: "smile blush happy" },
+    { e: "😍", k: "heart eyes love" }, { e: "🙏", k: "pray please thanks" },
+    { e: "😭", k: "sob cry" }, { e: "🥰", k: "smiling hearts love" },
+    { e: "😅", k: "sweat smile phew" }, { e: "🤣", k: "rofl laugh rolling" },
+    { e: "😘", k: "kiss blow" }, { e: "😉", k: "wink" },
+    { e: "😎", k: "cool sunglasses" }, { e: "🤔", k: "thinking hmm" },
+    { e: "🙄", k: "eye roll" }, { e: "😬", k: "grimace yikes awkward" },
+    { e: "😢", k: "cry sad tear" }, { e: "😮", k: "wow surprised open mouth" },
+    { e: "😡", k: "angry mad" }, { e: "😴", k: "sleep tired zzz" },
+    { e: "👏", k: "clap applause" }, { e: "🙌", k: "raised hands yay hooray" },
+    { e: "💪", k: "strong muscle flex" }, { e: "👀", k: "eyes look" },
+    { e: "🔥", k: "fire lit hot" }, { e: "✨", k: "sparkles" },
+    { e: "🎉", k: "party tada celebrate congrats" }, { e: "🥳", k: "party face celebrate birthday" },
+    { e: "💯", k: "hundred perfect" }, { e: "✅", k: "check done yes" },
+    { e: "👌", k: "ok perfect" }, { e: "🤞", k: "fingers crossed luck" },
+    { e: "🤷", k: "shrug dunno" }, { e: "🤦", k: "facepalm" },
+    { e: "👋", k: "wave hi hello bye" }, { e: "💀", k: "skull dead lol" }
+  ]
+  property var allEmojis: []
+  property var recentEmojis: []
+  property bool picking: false
+  property string emojiQuery: ""
+  property int emojiCursor: 0
+  readonly property var emojiResults: {
+    var q = emojiQuery.trim().toLowerCase()
+    var out = []
+    var seen = {}
+    function add(item) { if (item && item.e && !seen[item.e]) { seen[item.e] = true; out.push(item) } }
+    if (q === "") {
+      for (var i = 0; i < recentEmojis.length; i++) add({ e: recentEmojis[i], k: "" })
+      for (var j = 0; j < favourites.length; j++) add(favourites[j])
+      return out
+    }
+    var from = allEmojis.length > 0 ? allEmojis : favourites
+    for (var n = 0; n < from.length && out.length < 120; n++)
+      if (String(from[n].k || "").toLowerCase().indexOf(q) >= 0) add(from[n])
+    return out
+  }
+
+  FileView {
+    path: (Quickshell.env("OMARCHY_PATH") || "/usr/share/omarchy") + "/shell/plugins/emojis/emojis.json"
+    printErrors: false
+    onLoaded: {
+      try {
+        var list = JSON.parse(text())
+        if (Array.isArray(list)) root.allEmojis = list
+      } catch (e) {}
+    }
+  }
+
+  function openPicker() {
+    picking = true
+    emojiQuery = ""
+    emojiCursor = 0
+    Qt.callLater(function() {
+      var c = panel.loadedContent
+      if (c && c.emojiSearch) { c.emojiSearch.text = ""; c.emojiSearch.forceActiveFocus() }
+    })
+  }
+
+  function closePicker() {
+    picking = false
+    Qt.callLater(function() {
+      var c = panel.loadedContent
+      if (c && c.reply && root.view === "chat") c.reply.forceActiveFocus()
+    })
+  }
+
+  function togglePicker() { if (picking) closePicker(); else openPicker() }
+
+  // Into the reply where the cursor was. A click leaves the picker open for
+  // another; Enter in the picker's search puts it away.
+  function pickEmoji(e, done) {
+    var c = panel.loadedContent
+    if (!c || !c.reply || !e) return
+    var at = c.reply.cursorPosition
+    c.reply.insert(at, e)
+    c.reply.cursorPosition = at + e.length
+    var r = [e]
+    for (var i = 0; i < recentEmojis.length && r.length < 8; i++) if (recentEmojis[i] !== e) r.push(recentEmojis[i])
+    recentEmojis = r
+    if (done) closePicker()
+  }
+
+  function moveEmojiCursor(step) {
+    if (emojiResults.length === 0) return
+    emojiCursor = Math.max(0, Math.min(emojiResults.length - 1, emojiCursor + step))
   }
 
   function sendReply() {
@@ -201,6 +301,7 @@ Panel {
     } else {
       // Nothing is on screen any more, so nothing new should count as read.
       if (service && view === "chat") service.closeChat()
+      picking = false
       view = "list"
       chatId = ""
     }
@@ -239,10 +340,11 @@ Panel {
     content: PanelKeyCatcher {
       id: keys
       property alias reply: reply
+      property alias emojiSearch: emojiSearch
       anchors.fill: parent
       implicitHeight: column.implicitHeight
-      // While a reply is being typed, every key is the field's.
-      blocked: reply.activeFocus
+      // While a reply or an emoji search is being typed, every key is the field's.
+      blocked: reply.activeFocus || emojiSearch.activeFocus
       onMoveRequested: function(dx, dy) {
         if (dy !== 0) root.moveCursor(dy)
         else if (dx < 0 && root.view === "list" && root.folder) root.leaveFolder()
@@ -583,15 +685,169 @@ Panel {
           }
         }
 
-        TextField {
-          id: reply
+        // ---------- Emoji picker ----------
+        ColumnLayout {
           Layout.fillWidth: true
+          visible: root.view === "chat" && root.picking
+          spacing: Style.spacing.sm
+
+          TextField {
+            id: emojiSearch
+            Layout.fillWidth: true
+            foreground: root.ink
+            placeholderText: "Search emoji"
+            onTextChanged: { root.emojiQuery = text; root.emojiCursor = 0 }
+            Keys.onPressed: function(event) {
+              var cols = emojiGrid.columns
+              if (event.key === Qt.Key_Escape) root.closePicker()
+              else if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter) {
+                var hit = root.emojiResults[root.emojiCursor]
+                if (hit) root.pickEmoji(hit.e, true)
+              }
+              else if (event.key === Qt.Key_Tab || event.key === Qt.Key_Backtab) root.closePicker()
+              else if (event.key === Qt.Key_Down) root.moveEmojiCursor(cols)
+              else if (event.key === Qt.Key_Up) root.moveEmojiCursor(-cols)
+              else if (event.key === Qt.Key_Right && emojiSearch.cursorPosition === emojiSearch.length) root.moveEmojiCursor(1)
+              else if (event.key === Qt.Key_Left && emojiSearch.cursorPosition === emojiSearch.length && root.emojiCursor > 0) root.moveEmojiCursor(-1)
+              else return
+              event.accepted = true
+            }
+          }
+
+          GridView {
+            id: emojiGrid
+            readonly property int columns: Math.max(1, Math.floor(width / Style.space(36)))
+            readonly property int rowCount: Math.ceil(root.emojiResults.length / columns)
+            Layout.fillWidth: true
+            Layout.preferredHeight: Math.min(rowCount, 4) * cellHeight
+            visible: root.emojiResults.length > 0
+            cellWidth: width / columns
+            cellHeight: Style.space(36)
+            clip: true
+            boundsBehavior: Flickable.StopAtBounds
+            model: root.emojiResults
+            currentIndex: root.emojiCursor
+            onCurrentIndexChanged: positionViewAtIndex(currentIndex, GridView.Contain)
+            delegate: Item {
+              id: cell
+              required property var modelData
+              required property int index
+              width: emojiGrid.cellWidth
+              height: emojiGrid.cellHeight
+              Rectangle {
+                anchors.fill: parent
+                anchors.margins: Style.space(2)
+                radius: Style.cornerRadius
+                color: root.ink
+                opacity: cell.index === root.emojiCursor ? 0.14 : (cellMouse.containsMouse ? 0.08 : 0)
+              }
+              Text {
+                anchors.centerIn: parent
+                textFormat: Text.PlainText
+                text: cell.modelData.e
+                font.pixelSize: Math.round(Style.font.title * 1.4)
+              }
+              MouseArea {
+                id: cellMouse
+                anchors.fill: parent
+                hoverEnabled: true
+                cursorShape: Qt.PointingHandCursor
+                onClicked: { root.emojiCursor = cell.index; root.pickEmoji(cell.modelData.e, false) }
+              }
+            }
+          }
+
+          Text {
+            Layout.fillWidth: true
+            visible: root.emojiResults.length === 0
+            textFormat: Text.PlainText
+            text: "No emoji matches “" + root.emojiQuery.trim() + "”"
+            color: root.ink
+            opacity: 0.6
+            font.family: Style.font.family
+            font.pixelSize: Style.font.bodySmall
+            elide: Text.ElideRight
+          }
+        }
+
+        // ---------- Reply box ----------
+        // Grows with what is typed, up to three lines, then scrolls.
+        BorderSurface {
+          id: replyBox
+          readonly property bool focused: reply.activeFocus
+          readonly property bool hot: replyHover.hovered
+          readonly property real inset: Style.space(3)
+          Layout.fillWidth: true
+          Layout.preferredHeight: Math.max(replyScroll.height, emojiButton.implicitHeight) + inset * 2 + borderTop + borderBottom
           visible: root.view === "chat"
           enabled: !root.stopped
-          foreground: root.ink
-          placeholderText: root.chatTitle !== "" ? "Reply to " + root.chatTitle : "Reply"
-          onAccepted: root.sendReply()
-          Keys.onEscapePressed: root.back()
+          radius: Style.cornerRadius
+          color: Style.controlFill(focused, hot, root.ink, root.accent)
+          borderSpec: Border.controlSpec(focused ? "focus" : (hot ? "hover-cursor" : "normal"), root.ink, root.accent)
+
+          HoverHandler { id: replyHover }
+
+          FontMetrics { id: replyFont; font: reply.font }
+
+          Button {
+            id: emojiButton
+            anchors.left: parent.left
+            anchors.bottom: parent.bottom
+            anchors.leftMargin: replyBox.inset + replyBox.borderLeft
+            anchors.bottomMargin: replyBox.inset + replyBox.borderBottom
+            iconText: "󰇵"
+            foreground: root.ink
+            selected: root.picking
+            horizontalPadding: Style.space(4)
+            verticalPadding: Style.space(2)
+            tooltipText: root.picking ? "Close emoji (Esc)" : "Emoji (Ctrl+E)"
+            onClicked: root.togglePicker()
+          }
+
+          Flickable {
+            id: replyScroll
+            anchors.left: emojiButton.right
+            anchors.right: parent.right
+            anchors.verticalCenter: parent.verticalCenter
+            anchors.rightMargin: replyBox.inset + replyBox.borderRight
+            height: Math.min(reply.implicitHeight, Math.ceil(replyFont.lineSpacing * 3) + reply.topPadding + reply.bottomPadding)
+            clip: true
+            boundsBehavior: Flickable.StopAtBounds
+
+            Controls.TextArea.flickable: Controls.TextArea {
+              id: reply
+              textFormat: TextEdit.PlainText
+              wrapMode: TextEdit.Wrap
+              background: null
+              color: root.ink
+              selectionColor: Style.selectionFillFor(root.ink, root.accent)
+              selectedTextColor: root.ink
+              placeholderText: root.chatTitle !== "" ? "Reply to " + root.chatTitle : "Reply"
+              placeholderTextColor: Qt.darker(root.ink, 1.6)
+              font.family: Style.font.family
+              font.pixelSize: Style.font.body
+              leftPadding: Style.space(4)
+              rightPadding: Style.space(4)
+              topPadding: Style.space(3)
+              bottomPadding: Style.space(3)
+              // Enter sends; Shift+Enter starts a new line.
+              Keys.onReturnPressed: function(event) {
+                if (event.modifiers & Qt.ShiftModifier) { event.accepted = false; return }
+                root.sendReply()
+              }
+              Keys.onEnterPressed: function(event) {
+                if (event.modifiers & Qt.ShiftModifier) { event.accepted = false; return }
+                root.sendReply()
+              }
+              Keys.onEscapePressed: root.back()
+              Keys.onPressed: function(event) {
+                if (event.key === Qt.Key_E && (event.modifiers & Qt.ControlModifier)) {
+                  root.togglePicker()
+                  event.accepted = true
+                }
+              }
+            }
+          }
         }
 
         // ---------- Footer ----------
@@ -603,7 +859,7 @@ Panel {
           Text {
             Layout.fillWidth: true
             textFormat: Text.PlainText
-            text: root.view === "chat" ? "Enter sends · Esc goes back"
+            text: root.view === "chat" ? (root.picking ? "Enter picks · Esc back to typing" : "Enter sends · Shift+Enter new line · Ctrl+E emoji")
               : (root.folder ? "Esc goes back to all conversations" : "New conversations start in Fizz")
             color: root.ink
             opacity: 0.5

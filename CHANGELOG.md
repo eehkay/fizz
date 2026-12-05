@@ -3,6 +3,17 @@
 Newest first. Press `w` in the app to read this there, or run
 `fizz changes`.
 
+## Unreleased
+
+- **Emoji in the bar widget.** The smiley at the left of the reply box,
+  or `Ctrl+E` while typing, opens a picker above it. Type to search,
+  arrows and `Enter` to pick one, or click as many as you like. `Esc`
+  goes back to typing.
+- **Longer replies in the bar widget.** The reply box grows to three
+  lines as you type, then scrolls. `Shift+Enter` starts a new line;
+  `Enter` still sends. Reinstall the widget with `fizz widget install`
+  to get both.
+
 ## 0.9.0 — 2026-12-02
 
 - **Pin conversations.** Press `p` on a conversation in the chat list to
