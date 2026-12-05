@@ -3,7 +3,7 @@
 Newest first. Press `w` in the app to read this there, or run
 `fizz changes`.
 
-## Unreleased
+## 0.9.1 — 2026-12-05
 
 - **Emoji in the bar widget.** The smiley at the left of the reply box,
   or `Ctrl+E` while typing, opens a picker above it. Type to search,
