@@ -1,5 +1,5 @@
 //! `fizz setup`: ask for the server's address and password, test them, and
-//! save them to `~/.config/fizz/env`.
+//! save them to `~/.config/fizz/env`. Then offer optional GIF search.
 //!
 //! The password shows as dots while it is typed, and nothing is saved
 //! until the server has accepted it (or the user says to save regardless).
@@ -88,7 +88,7 @@ impl Drop for KeyByKey {
 /// Where there is no terminal to do that on (input piped in), it is read
 /// as an ordinary line.
 fn ask_hidden(label: &str) -> Result<Option<String>> {
-    if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+    if !io::stdin().is_terminal() {
         return ask(label);
     }
     let mut out = io::stdout();
@@ -113,10 +113,7 @@ fn ask_hidden(label: &str) -> Result<Option<String>> {
     };
     drop(reading);
     println!();
-    if cancelled {
-        quit(130);
-    }
-    Ok(Some(typed))
+    Ok((!cancelled).then_some(typed))
 }
 
 /// Say what a failed test means and what to try, in place of the bare error.
@@ -168,9 +165,56 @@ fn indented(text: &str) -> String {
     )
 }
 
-/// Ask for the server details, test them, and save them. Returns once
-/// something has been saved; quitting part-way ends the program.
 pub async fn run() -> Result<Outcome> {
+    let outcome = connect().await?;
+    // A skipped or failed optional step must leave BlueBubbles ready to use.
+    if let Err(problem) = setup_gifs() {
+        println!("GIF key not saved. {problem} You can add it later with `fizz config`.");
+    }
+    Ok(outcome)
+}
+
+fn setup_gifs() -> Result<()> {
+    if std::env::var("KLIPY_API_KEY").is_ok_and(|key| !key.trim().is_empty()) {
+        println!("GIF search uses KLIPY_API_KEY from your environment.");
+        return Ok(());
+    }
+    let settings = config::setup_settings()?;
+    let configured = crate::gifs::configured_key(&settings.gifs.klipy_api_key).is_some();
+    println!("Optional GIF search (Ctrl+G)");
+    println!("  Get an app key at https://partner.klipy.com/");
+    println!("  KLIPY receives your GIF searches when you use the picker.\n");
+    let label = if configured {
+        "KLIPY app key [Enter keeps it]: "
+    } else {
+        "KLIPY app key [Enter skips]: "
+    };
+    loop {
+        let Some(typed) = ask_hidden(label)? else {
+            if io::stdin().is_terminal() {
+                println!("Server details saved. GIF settings unchanged.");
+                std::process::exit(130);
+            }
+            // Existing scripts can still provide just two lines.
+            break;
+        };
+        let key = typed.trim();
+        if key.is_empty() {
+            break;
+        }
+        if !crate::gifs::valid_key_format(key) {
+            println!("Paste just the app key, or press Enter to leave it unchanged.");
+            continue;
+        }
+        config::save_klipy_key(&config::settings_path(), key)?;
+        println!("GIF key saved in config.toml. Press Ctrl+G while writing to search.");
+        break;
+    }
+    Ok(())
+}
+
+/// Ask for the server details, test them, and save them.
+async fn connect() -> Result<Outcome> {
     let existing = config::load()?;
     let at_terminal = io::stdin().is_terminal();
     let mut url = existing.as_ref().map(|c| c.url.clone()).unwrap_or_default();
@@ -199,6 +243,7 @@ pub async fn run() -> Result<Outcome> {
             false => "Server password [Enter keeps it]: ",
         };
         match ask_hidden(label)? {
+            None if at_terminal => quit(130),
             None => quit(1),
             Some(typed) if !typed.is_empty() => password = typed,
             Some(_) => {}

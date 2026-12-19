@@ -269,6 +269,20 @@ pub struct Search {
     pub max_mb: u64,
 }
 
+#[derive(Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Gifs {
+    pub klipy_api_key: String,
+}
+
+impl std::fmt::Debug for Gifs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Gifs")
+            .field("configured", &!self.klipy_api_key.is_empty())
+            .finish()
+    }
+}
+
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Settings {
@@ -279,6 +293,7 @@ pub struct Settings {
     pub notifications: Notifications,
     pub appearance: Appearance,
     pub media: Media,
+    pub gifs: Gifs,
     pub messages: Messages,
 }
 
@@ -436,6 +451,11 @@ file_cache_mb = 250
 # them until the size limit pushes them out.
 file_cache_days = 14
 
+[gifs]
+# Optional. Get your own app key at https://partner.klipy.com/ for Ctrl+G.
+# KLIPY receives your GIF searches. Remove the key before sharing this file.
+klipy_api_key = ""
+
 [messages]
 # Added to phone numbers typed without a country code when starting a chat.
 default_country_code = "+1"
@@ -461,6 +481,48 @@ pub fn settings_path() -> PathBuf {
     config_path().with_file_name("config.toml")
 }
 
+/// Setup runs before the app's first settings read. Avoid filling SETTINGS
+/// with the old key, so the first conversation can use the new one.
+pub fn setup_settings() -> Result<Settings> {
+    let (settings, problem) = read_settings(&settings_path());
+    if problem.is_some() {
+        bail!("Check config.toml with `fizz config` first.");
+    }
+    Ok(settings)
+}
+
+/// Change only the GIF key, retaining comments and the user's formatting.
+/// Keep parse errors private since they can quote the key.
+pub fn save_klipy_key(path: &std::path::Path, key: &str) -> Result<()> {
+    let path = path.canonicalize()?;
+    let text = std::fs::read_to_string(&path)?;
+    let mut doc = text
+        .parse::<toml_edit::DocumentMut>()
+        .ok()
+        .context("Invalid config.toml")?;
+    let gifs = doc["gifs"]
+        .or_insert(toml_edit::table())
+        .as_table_like_mut()
+        .context("Expected a [gifs] table")?;
+    if let Some(old) = gifs
+        .get_mut("klipy_api_key")
+        .and_then(toml_edit::Item::as_value_mut)
+    {
+        let mut value = toml_edit::Value::from(key);
+        *value.decor_mut() = old.decor().clone();
+        *old = value;
+    } else {
+        gifs.insert("klipy_api_key", toml_edit::value(key));
+    }
+    let updated = doc.to_string();
+    Settings::parse(&updated).ok().context("Invalid config.toml")?;
+    let dir = path.parent().context("Missing config directory")?;
+    let mut file = tempfile::NamedTempFile::new_in(dir)?;
+    file.write_all(updated.as_bytes())?;
+    file.persist(path)?;
+    Ok(())
+}
+
 /// `~/x` as a real path.
 pub fn expand_home(path: &str) -> PathBuf {
     match path.strip_prefix("~/") {
@@ -474,8 +536,14 @@ impl Settings {
     /// Parse, then pull anything silly back into a workable range.
     fn parse(text: &str) -> Result<Self, String> {
         let mut s: Settings = toml::from_str(text).map_err(|e| {
-            // The first line of toml's message says what and where.
-            e.to_string().lines().take(3).collect::<Vec<_>>().join(" ").trim().to_string()
+            // TOML's diagnostics include the offending input, possibly a key.
+            match e.span() {
+                Some(span) => {
+                    let line = 1 + text.as_bytes()[..span.start].iter().filter(|&&b| b == b'\n').count();
+                    format!("Check line {line} of config.toml")
+                }
+                None => "Check the syntax and option names in config.toml".into(),
+            }
         })?;
         s.appearance.list_width = s.appearance.list_width.clamp(20, 60);
         s.appearance.conversation_width = s.appearance.conversation_width.clamp(40, 400);
@@ -500,6 +568,17 @@ impl Settings {
 
 static SETTINGS: OnceLock<(Settings, Option<String>)> = OnceLock::new();
 
+fn create_settings(path: &std::path::Path) -> std::io::Result<()> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.open(path)?.write_all(SETTINGS_TEMPLATE.as_bytes())
+}
+
 /// Read the settings file at `path`: the settings to use, and what is
 /// wrong with the file if it could not be used. Only a file that is not
 /// there is written out afresh. One that is there but cannot be read (a
@@ -516,7 +595,7 @@ fn read_settings(path: &std::path::Path) -> (Settings, Option<String>) {
             if let Some(dir) = path.parent() {
                 let _ = std::fs::create_dir_all(dir);
             }
-            let _ = std::fs::write(path, SETTINGS_TEMPLATE);
+            let _ = create_settings(path);
             (Settings::default(), None)
         }
         Err(e) => (Settings::default(), Some(format!("it could not be read ({e})"))),
@@ -542,7 +621,17 @@ pub fn edit_settings() -> Result<()> {
     let path = settings_path();
     loaded();
     if !path.exists() {
-        std::fs::write(&path, SETTINGS_TEMPLATE)?;
+        create_settings(&path)?;
+    }
+    // Older settings files could be readable by other accounts.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut permissions = path.metadata()?.permissions();
+        if permissions.mode() & 0o077 != 0 {
+            permissions.set_mode(permissions.mode() & !0o077);
+            std::fs::set_permissions(&path, permissions)?;
+        }
     }
     let editor = std::env::var("VISUAL")
         .or_else(|_| std::env::var("EDITOR"))
@@ -586,6 +675,54 @@ mod tests {
     }
 
     #[test]
+    fn gif_key_is_optional_and_stays_out_of_diagnostics() {
+        assert!(Settings::parse("[media]").unwrap().gifs.klipy_api_key.is_empty());
+        let settings = Settings::parse("[gifs]\nklipy_api_key = \"sample-key\"").unwrap();
+        assert_eq!(settings.gifs.klipy_api_key, "sample-key");
+        assert!(!format!("{settings:?}").contains("sample-key"));
+        let error = Settings::parse("[gifs]\nklipy_api_key = sample-key").unwrap_err();
+        assert!(error.contains("line 2") && !error.contains("sample-key"));
+        assert!(Settings::parse("[gifs]\nklippy_api_key = \"typo\"").is_err());
+    }
+
+    #[test]
+    fn setup_changes_only_the_gif_key_and_keeps_it_private() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        read_settings(&path);
+        save_klipy_key(&path, "first-key").unwrap();
+        let updated = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(updated, SETTINGS_TEMPLATE.replace("klipy_api_key = \"\"", "klipy_api_key = \"first-key\""));
+        let custom = "# My settings\n[media]\npictures = false\n[gifs]\nklipy_api_key = \"old\" # private\n";
+        std::fs::write(&path, custom).unwrap();
+        save_klipy_key(&path, "new").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), custom.replace("old", "new"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(path.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+        }
+    }
+
+    #[test]
+    fn setup_adds_a_missing_gifs_section_and_leaves_broken_settings_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "[media]\npictures = false\n").unwrap();
+        save_klipy_key(&path, "new").unwrap();
+        let (settings, problem) = read_settings(&path);
+        assert!(problem.is_none() && !settings.media.pictures);
+        assert_eq!(settings.gifs.klipy_api_key, "new");
+
+        for broken in ["[gifs]\nklipy_api_key = private-key", "[gifs]\nunknown = true"] {
+            std::fs::write(&path, broken).unwrap();
+            let error = save_klipy_key(&path, "new").unwrap_err();
+            assert!(!format!("{error:#}").contains("private-key"));
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), broken);
+        }
+    }
+
+    #[test]
     fn a_password_reads_back_as_it_was_typed() {
         for password in ["plain", "trailing space ", " leading", "\"quoted\"", "'single'", "a=b#c", "ends with \""] {
             let config = Config {
@@ -609,6 +746,11 @@ mod tests {
         let (settings, problem) = read_settings(&fresh);
         assert!(problem.is_none() && settings.media.pictures);
         assert_eq!(std::fs::read_to_string(&fresh).unwrap(), SETTINGS_TEMPLATE);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(fresh.metadata().unwrap().permissions().mode() & 0o077, 0);
+        }
         // There, but not text: reported, defaults used, file untouched.
         let odd = dir.join("odd.toml");
         let mine = b"# caf\xe9\n[media]\npictures = false\n".to_vec();

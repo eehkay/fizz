@@ -308,7 +308,8 @@ pub fn picture(guid: &str, box_px: (u32, u32)) -> DynamicImage {
 /// picture's width and height).
 fn scene(guid: &str, box_px: (u32, u32), sun_at: (f32, f32)) -> DynamicImage {
     let seed = guid.bytes().fold(7u32, |a, b| a.wrapping_mul(31) + u32::from(b));
-    let (w, h) = (640u32, 420u32);
+    // Drawing a grid of animated thumbnails needs many small frames at once.
+    let (w, h) = if box_px.0 <= 256 { (160u32, 105u32) } else { (640, 420) };
     let hue = (seed % 3) as usize;
     let img = RgbImage::from_fn(w, h, |x, y| {
         let (fx, fy) = (x as f32 / w as f32, y as f32 / h as f32);

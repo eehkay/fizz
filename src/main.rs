@@ -10,6 +10,7 @@ mod config;
 mod demo;
 mod emoji;
 mod files;
+mod gifs;
 mod images;
 mod index;
 mod input;
@@ -50,7 +51,7 @@ Fizz — iMessage in your terminal, through a BlueBubbles server
 
 Usage:
   fizz            Open the app (asks for server details the first time)
-  fizz setup      Enter or change the server address and password
+  fizz setup      Set up BlueBubbles and optionally add a KLIPY key for GIFs
   fizz check      Test the connection and print what was found
   fizz config     Open the settings file in your editor
   fizz update     Install the newest version (--check only looks)
@@ -565,6 +566,7 @@ fn snapshot(size: Option<&str>) -> Result<()> {
         app.splash_until = None;
         for name in keys.split_whitespace() {
             let code = match name {
+                "Ctrl+G" => KeyCode::Char('g'),
                 "Enter" => KeyCode::Enter,
                 "Esc" => KeyCode::Esc,
                 "Tab" => KeyCode::Tab,
@@ -580,7 +582,8 @@ fn snapshot(size: Option<&str>) -> Result<()> {
             // Drawn before each key, as it would be: some keys act on
             // what the last frame put where.
             terminal.draw(|frame| ui::draw(frame, &mut app))?;
-            app.on_terminal(Event::Key(KeyEvent::new(code, KeyModifiers::NONE)));
+            let modifiers = if name == "Ctrl+G" { KeyModifiers::CONTROL } else { KeyModifiers::NONE };
+            app.on_terminal(Event::Key(KeyEvent::new(code, modifiers)));
         }
     }
     terminal.draw(|frame| ui::draw(frame, &mut app))?;

@@ -113,9 +113,17 @@ Checking http://my-mac:1234 … connected (BlueBubbles 1.9.9 on macOS 15.5).
 Saved to ~/.config/fizz/env, readable only by you.
 ```
 
-Nothing is saved until the server has accepted them. If it hasn't, Fizz
-says whether the address or the password was the problem and asks again.
-After that it runs a fuller test, where you are looking for:
+If the connection fails, Fizz explains what went wrong and lets you
+retry or save the details anyway.
+
+Once your server details are saved, Fizz offers [GIF search](#finding-a-gif).
+Paste your own [KLIPY app key](https://partner.klipy.com/) or press
+`Enter` to skip. The key appears as dots. On later runs, `Enter` keeps
+your existing key. If you set `KLIPY_API_KEY` in the environment, Fizz
+uses it and skips the prompt.
+
+After a successful connection, `fizz setup` runs a fuller test. Look for
+these lines in the output.
 
 ```
 Messages ok
@@ -277,7 +285,7 @@ the latest version is. To turn checking off, set `check = false` under
 
 ```sh
 fizz           # open the app (asks for server details if there are none)
-fizz setup     # enter or change the server address and password
+fizz setup     # set up BlueBubbles and optionally add a KLIPY key for GIFs
 fizz check     # test the connection without opening the app
 fizz config    # open the settings file in your $EDITOR
 fizz update    # install the newest version (--check only looks)
@@ -312,6 +320,7 @@ its default written out, each with a comment. It covers:
 - **Media:** inline pictures on or off, how large they are drawn, playing
   GIFs, video stills and their size limit, where files are saved, and how
   much the picture and file caches may hold
+- **GIFs** lets you set your own [KLIPY key for GIF search](#finding-a-gif).
 - **Messages:** default country code for new chats, send method, the emoji
   popup, how often to poll, whether to mark chats read on the server and
   whether to show others when you are typing
@@ -319,8 +328,9 @@ its default written out, each with a comment. It covers:
 Restart Fizz after changing it. A typo does not stop Fizz starting: it says
 so in the status line (and in `fizz check`) and uses the defaults.
 
-The server address and password are kept apart from those, in
-`~/.config/fizz/env`, so the settings file is safe to share:
+Remove your KLIPY key before sharing `config.toml`. Fizz keeps the
+BlueBubbles server address and password separately in `~/.config/fizz/env`.
+Here is an example.
 
 ```sh
 BB_URL=http://my-mac:1234
@@ -352,6 +362,7 @@ The essentials:
 | Writing      | `Enter`                     | Send                         |
 |              | `Shift+Enter` or `Ctrl+J`   | New line                     |
 |              | `←` `→` `↑` `↓`             | Move through what you are typing (`Ctrl+←` `→` by word); with the box empty, `↑` `↓` scroll the conversation |
+|              | `Ctrl+G`                    | [Find and attach a GIF](#finding-a-gif) |
 |              | `:name`                     | Emoji: `:thu`, then `↑` `↓` and `Tab`; or finish it as `:fire:` |
 |              | drop a file on the window   | Attach it                    |
 |              | `Ctrl+V`                    | Attach a picture from the clipboard |
@@ -532,6 +543,42 @@ itself; there is nothing to configure.
 `fizz check` says which of these you have. Where pictures are blocks, Enter
 on one still opens the real thing in your image viewer. Fizz does not
 install a terminal for you.
+
+## Finding a GIF
+
+Press `Ctrl+G` in the message box to browse trending GIFs or type a search.
+Use the arrows to choose, `PageDown` and `PageUp` for more results, and
+`Ctrl+U` to clear the search. `Esc` cancels. `Enter` attaches the GIF and
+returns to your draft. Press `Enter` again when you're ready to send.
+Previews animate in kitty and Ghostty when `animate_gifs` is on.
+
+Try it offline with `fizz --demo`. Open a chat, press `Ctrl+G` and type
+`sun` to filter the generated examples.
+
+For live GIF search, get your own app key from the
+[KLIPY Partner Panel](https://partner.klipy.com/). Enter it during
+first-run setup or run `fizz setup` again. You can also run `fizz config` to open
+`~/.config/fizz/config.toml`. Fill in the key under `[gifs]`, or add this
+section if it's missing.
+
+```toml
+[gifs]
+klipy_api_key = "your-app-key"
+```
+
+Save and restart Fizz. Keep the key private. If you share your settings
+across machines, you can set `KLIPY_API_KEY` in the environment instead.
+Fizz checks the environment first, then the setting, then the separate
+`~/.config/fizz/klipy-key` file. Without a key, `Ctrl+G` shows setup
+instructions and the rest of Fizz works as usual.
+
+With a key configured, opening the picker contacts KLIPY for trending
+GIFs. As you type, Fizz sends the search terms to KLIPY after a short
+pause. It never includes
+your draft, contacts or conversation history in those requests. Previews
+stay in memory. The selected GIF is a temporary file so you can retry a
+failed send. Fizz removes it after a successful send, when you remove the
+attachment or when Fizz exits normally.
 
 ## Sending files
 

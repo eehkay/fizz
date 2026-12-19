@@ -5,7 +5,6 @@ use ratatui::crossterm::event::{
 };
 use ratatui::layout::{Position, Rect};
 use ratatui_image::picker::Picker;
-use ratatui_image::sliced::SlicedProtocol;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -56,6 +55,7 @@ const SCAN_PAGE: usize = 400;
 const MESSAGE_PAGE: usize = 50;
 
 pub enum AppEvent {
+    Gif(Arc<()>, crate::gifs::Update),
     /// A slice of the newest messages, from which the chat list is built.
     Recent {
         /// Whether this was a request for older history (scrolling down
@@ -542,6 +542,9 @@ pub struct App {
     /// Which row of the emoji popup is highlighted, and whether Esc hid it.
     pub emoji_index: usize,
     emoji_hidden: bool,
+    pub gifs: Option<crate::gifs::Search>,
+    // Own just the temporary GIFs, including those in drafts and failed sends.
+    gif_files: HashMap<PathBuf, tempfile::TempPath>,
     /// Files that will go out with the next send.
     pub pending_files: Vec<PathBuf>,
     draft_files: HashMap<String, Vec<PathBuf>>,
@@ -718,6 +721,8 @@ impl App {
             drafts: HashMap::new(),
             emoji_index: 0,
             emoji_hidden: false,
+            gifs: None,
+            gif_files: HashMap::new(),
             pending_files: Vec::new(),
             draft_files: HashMap::new(),
             unread: HashSet::new(),
@@ -2060,6 +2065,7 @@ impl App {
     /// tapback being chosen, an unsend waiting for its answer. Each names
     /// a message in that conversation, so none may outlive it being open.
     fn drop_unfinished(&mut self) {
+        self.gifs = None;
         if let Some((_, _, draft)) = self.editing.take() {
             self.input.set(draft);
         }
@@ -2657,29 +2663,7 @@ impl App {
     }
 
     fn set_image(&mut self, guid: String, result: Result<images::Loaded, String>) {
-        let state = match result {
-            Ok(images::Loaded::Still(picture)) => SlicedProtocol::new(&self.picker, picture, None)
-                .map_or(ImageState::Failed, ImageState::Ready),
-            Ok(images::Loaded::Frames(frames)) => {
-                let (mut pictures, mut delays) = (Vec::new(), Vec::new());
-                for (picture, delay) in frames {
-                    if let Ok(protocol) = SlicedProtocol::new(&self.picker, picture, None) {
-                        pictures.push(protocol);
-                        delays.push(delay);
-                    }
-                }
-                if pictures.is_empty() {
-                    ImageState::Failed
-                } else {
-                    ImageState::Animated {
-                        frames: pictures,
-                        delays,
-                        started: Instant::now(),
-                    }
-                }
-            }
-            Err(_) => ImageState::Failed,
-        };
+        let state = ImageState::from_loaded(&self.picker, result.ok());
         self.images.insert(guid, state);
     }
 
@@ -2850,6 +2834,9 @@ impl App {
             return;
         };
         if let Some(convo) = self.open.as_ref().and_then(|g| self.convos.get_mut(g)) {
+            if let Some(path) = convo.messages.iter().find(|m| m.guid == guid).and_then(|m| m.local_file.as_ref()) {
+                self.gif_files.remove(path);
+            }
             convo.messages.retain(|m| m.guid != guid);
         }
         self.selected = None;
@@ -2901,6 +2888,7 @@ impl App {
                     && crate::config::settings().messages.send_typing
                     && self.focus == Focus::Compose
                     && self.editing.is_none()
+                    && self.gifs.is_none()
                     && !self.input.is_empty()
                     && self.last_keystroke.elapsed() < Duration::from_secs(8)
             });
@@ -2965,6 +2953,11 @@ impl App {
         self.index.retain(|c| c.guid != guid);
         self.convos.remove(guid);
         self.drafts.remove(guid);
+        if let Some(files) = self.draft_files.remove(guid) {
+            for path in files {
+                self.gif_files.remove(&path);
+            }
+        }
         self.unread.remove(guid);
         self.pinned_chats.retain(|c| c != guid);
         self.muted.remove(guid);
@@ -2977,6 +2970,9 @@ impl App {
         }
         if self.open.as_deref() == Some(guid) {
             self.drop_unfinished();
+            for path in self.pending_files.drain(..) {
+                self.gif_files.remove(&path);
+            }
             self.open = None;
             self.images.clear();
             self.gif_budget = PLAYING_GIFS;
@@ -3551,6 +3547,13 @@ impl App {
             .unwrap_or_default()
     }
 
+    fn attach_gif(&mut self, file: tempfile::TempPath) {
+        self.gifs = None;
+        let path = file.to_path_buf();
+        self.gif_files.insert(path.clone(), file);
+        self.attach(vec![path]);
+    }
+
     /// Queue files to go out with the next message in the open chat.
     fn attach(&mut self, paths: Vec<PathBuf>) {
         if self.open.is_none() {
@@ -3770,6 +3773,13 @@ impl App {
 
     pub fn on_event(&mut self, event: AppEvent) {
         match event {
+            AppEvent::Gif(id, update) => {
+                if let Some(search) = &mut self.gifs
+                    && let Some(file) = search.update(id, update, &self.picker)
+                {
+                    self.attach_gif(file);
+                }
+            }
             AppEvent::Index(chats) => {
                 // A pinned conversation older than the list reaches is
                 // still shown, at the top where it was put.
@@ -4189,6 +4199,9 @@ impl App {
                         if let Some(c) = self.chats.iter_mut().find(|c| c.guid == chat) {
                             c.last_message = Some(real.clone());
                         }
+                        if let Some(path) = convo.messages.iter().find(|m| m.guid == temp).and_then(|m| m.local_file.as_ref()) {
+                            self.gif_files.remove(path);
+                        }
                         convo.confirm(&temp, real);
                     }
                     Err(e) => {
@@ -4492,6 +4505,7 @@ impl App {
         let gif = self
             .images
             .values()
+            .chain(self.gifs.iter().flat_map(|g| &g.previews))
             .filter_map(ImageState::frame_time)
             .min()
             .filter(|_| self.window_focused && !self.help && !self.stats && !self.filtering);
@@ -4641,6 +4655,8 @@ impl App {
                 self.on_key(key);
                 self.sync_typing();
             }
+            // Don't let a click change the recipient, or a paste escape into the draft.
+            Event::Mouse(_) | Event::Paste(_) if self.gifs.is_some() => {}
             // Files dragged onto the terminal arrive as pasted paths.
             Event::Paste(text) => match files::dropped_paths(&text) {
                 Some(paths) => self.attach(paths),
@@ -4671,6 +4687,14 @@ impl App {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         if ctrl && key.code == KeyCode::Char('c') {
             self.quit = true;
+            return;
+        }
+        if let Some(search) = &mut self.gifs {
+            if key.code == KeyCode::Esc || (ctrl && key.code == KeyCode::Char('g')) {
+                self.gifs = None;
+            } else if let Some(file) = search.key(key, &self.picker) {
+                self.attach_gif(file);
+            }
             return;
         }
         // Help: F1 anywhere, `?` wherever it would not be typed as text.
@@ -4846,6 +4870,16 @@ impl App {
                     .modifiers
                     .intersects(KeyModifiers::SHIFT | KeyModifiers::ALT);
 
+                if ctrl && key.code == KeyCode::Char('g') {
+                    if self.editing.is_some() || self.open.is_none() {
+                        return self.set_status("Open a conversation and finish editing first".into());
+                    }
+                    self.gifs = Some(crate::gifs::Search::new(
+                        self.api.is_none(), &self.picker, self.can_animate(), self.tx.clone(),
+                    ));
+                    return;
+                }
+
                 // While the emoji popup is up it takes the navigation keys.
                 let matches = self.emoji_matches();
                 if !matches.is_empty() {
@@ -4901,6 +4935,7 @@ impl App {
                     }
                     KeyCode::Backspace if self.input.is_empty() => {
                         if let Some(removed) = self.pending_files.pop() {
+                            self.gif_files.remove(&removed);
                             let name = removed.file_name().and_then(|n| n.to_str()).unwrap_or("file");
                             self.set_status(format!("Removed {name}"));
                         }
@@ -5191,6 +5226,67 @@ mod tests {
 
     fn press(app: &mut App, code: KeyCode) {
         app.on_filter_key(KeyEvent::new(code, KeyModifiers::NONE));
+    }
+
+    #[test]
+    fn gif_picker_keeps_the_draft_and_only_attaches_on_enter() {
+        let mut app = demo();
+        app.focus = Focus::Compose;
+        app.input.set("draft".into());
+        let open = KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL);
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        app.on_key(open);
+        app.on_key(key(KeyCode::Char('z')));
+        app.on_key(key(KeyCode::Enter));
+        assert!(app.gifs.as_ref().unwrap().items.is_empty());
+        app.on_key(key(KeyCode::Esc));
+        assert!(app.gifs.is_none() && app.pending_files.is_empty());
+        assert_eq!(app.input.text(), "draft");
+
+        app.on_key(open);
+        for c in "sun".chars() {
+            app.on_key(key(KeyCode::Char(c)));
+        }
+        app.on_key(key(KeyCode::Right));
+        let search = app.gifs.as_ref().unwrap();
+        assert_eq!(search.items[search.selected].title, "Sunset");
+        app.on_key(key(KeyCode::Enter));
+        assert!(app.gifs.is_none());
+        assert_eq!(app.input.text(), "draft");
+        let path = app.pending_files[0].clone();
+        assert!(images::decode_gif(&std::fs::read(&path).unwrap(), (32, 16)).unwrap().is_some());
+        app.input.clear();
+        app.on_key(key(KeyCode::Backspace));
+        assert!(app.pending_files.is_empty() && !path.exists());
+    }
+
+    #[test]
+    fn forgetting_a_chat_drops_its_pending_gifs_only() {
+        let mut app = demo();
+        let first = app.open.clone().unwrap();
+        let second = app.chats[1].guid.clone();
+        let file = tempfile::NamedTempFile::new().unwrap().into_temp_path();
+        let path = file.to_path_buf();
+        app.attach_gif(file);
+        app.open_chat(&second);
+        let other = tempfile::NamedTempFile::new().unwrap().into_temp_path();
+        let other_path = other.to_path_buf();
+        app.attach_gif(other);
+        app.forget_chat(&first);
+        assert!(!path.exists() && other_path.exists());
+        assert_eq!(app.pending_files.as_slice(), std::slice::from_ref(&other_path));
+        app.forget_chat(&second);
+        assert!(!other_path.exists() && app.pending_files.is_empty());
+    }
+
+    #[test]
+    fn changing_conversations_closes_gif_search() {
+        let mut app = demo();
+        app.focus = Focus::Compose;
+        app.on_key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL));
+        assert!(app.gifs.is_some());
+        app.open_chat(&app.chats[1].guid.clone());
+        assert!(app.gifs.is_none());
     }
 
     #[test]

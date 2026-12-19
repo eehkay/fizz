@@ -3,6 +3,13 @@
 Newest first. Press `w` in the app to read this there, or run
 `fizz changes`.
 
+## Unreleased
+
+- **GIF picker.** Press `Ctrl+G` while writing to search KLIPY, move with
+  the arrows and press `Enter` to attach a GIF. First-run setup and
+  `fizz setup` now ask for your own KLIPY app key. Press `Enter` to skip
+  or keep the saved key. Try the picker without a key in `fizz --demo`.
+
 ## 0.9.1 — 2026-12-05
 
 - **Emoji in the bar widget.** The smiley at the left of the reply box,

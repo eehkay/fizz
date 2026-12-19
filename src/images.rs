@@ -36,6 +36,32 @@ pub enum ImageState {
 }
 
 impl ImageState {
+    pub fn from_loaded(picker: &ratatui_image::picker::Picker, result: Option<Loaded>) -> Self {
+        match result {
+            Some(Loaded::Still(picture)) => SlicedProtocol::new(picker, picture, None)
+                .map_or(ImageState::Failed, ImageState::Ready),
+            Some(Loaded::Frames(frames)) => {
+                let (mut pictures, mut delays) = (Vec::new(), Vec::new());
+                for (picture, delay) in frames {
+                    if let Ok(protocol) = SlicedProtocol::new(picker, picture, None) {
+                        pictures.push(protocol);
+                        delays.push(delay);
+                    }
+                }
+                if pictures.is_empty() {
+                    ImageState::Failed
+                } else {
+                    ImageState::Animated {
+                        frames: pictures,
+                        delays,
+                        started: Instant::now(),
+                    }
+                }
+            }
+            None => ImageState::Failed,
+        }
+    }
+
     /// The picture to draw right now: the only one, or a GIF's current
     /// frame.
     pub fn current(&self) -> Option<&SlicedProtocol> {

@@ -137,6 +137,9 @@ fn preview(message: &Message) -> String {
 // ----- frame -----------------------------------------------------------
 
 pub fn draw(frame: &mut Frame, app: &mut App) {
+    if app.gifs.is_some() {
+        return draw_gifs(frame, app);
+    }
     let [main, status] =
         Layout::vertical([Constraint::Min(3), Constraint::Length(1)]).areas(frame.area());
 
@@ -261,6 +264,129 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     if app.forwarding.is_some() {
         draw_forwarding(frame, app, main);
     }
+}
+
+fn draw_gifs(frame: &mut Frame, app: &mut App) {
+    let Some(search) = &mut app.gifs else { return };
+    let theme = &app.theme;
+    let area = frame.area();
+    let w = area.width.min(68);
+    let h = area.height.min(if search.needs_setup() { 10 } else { 21 });
+    let popup = Rect::new((area.width - w) / 2, (area.height - h) / 2, w, h);
+    let accent = Style::new().fg(theme.accent).add_modifier(Modifier::BOLD);
+    let muted = Style::new().fg(theme.muted);
+    let title = if search.demo {
+        " GIFs · Demo "
+    } else {
+        " GIFs · Powered by KLIPY "
+    };
+    let panel = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(accent)
+        .title(title);
+    let inner = panel.inner(popup);
+    frame.render_widget(panel, popup);
+    if inner.height < 4 || inner.width < 8 {
+        return;
+    }
+    let [query, grid, detail, keys] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Min(1),
+        Constraint::Length(1),
+        Constraint::Length(1),
+    ])
+    .areas(inner);
+    if search.needs_setup() {
+        frame.render_widget(
+            Paragraph::new(search.note).wrap(ratatui::widgets::Wrap { trim: true }),
+            query.union(grid).union(detail),
+        );
+        frame.render_widget(Line::styled(" Esc close", muted), keys);
+        return;
+    }
+    let text = if search.query.is_empty() {
+        Line::from(vec![
+            Span::styled(" › ▏", accent),
+            Span::styled("Trending · type to search", muted),
+        ])
+    } else {
+        let mut tail = search.query.as_str();
+        while width(tail) > usize::from(w.saturating_sub(7)) {
+            tail = &tail[tail.chars().next().unwrap().len_utf8()..];
+        }
+        Line::from(vec![
+            Span::styled(" › ", accent),
+            Span::raw(tail),
+            Span::styled("▏", accent),
+        ])
+    };
+    frame.render_widget(text, query);
+    let hint = if w >= 56 && (search.more || search.page > 1) {
+        " ↑↓←→ choose   PgUp/Dn more   Enter attach   Esc close"
+    } else {
+        " ↑↓←→ move  ⏎ attach  Esc close"
+    };
+    frame.render_widget(Line::styled(hint, muted), keys);
+    if search.items.is_empty() {
+        frame.render_widget(
+            Paragraph::new(search.note)
+                .centered()
+                .wrap(ratatui::widgets::Wrap { trim: true }),
+            grid,
+        );
+        return;
+    }
+    let cols = usize::from((grid.width / 20).clamp(1, 3));
+    search.columns = cols;
+    let rows = usize::from((grid.height / 7).clamp(1, 2));
+    let first = search.selected / (rows * cols) * (rows * cols);
+    let cw = grid.width / cols as u16;
+    let ch = grid.height / rows as u16;
+    for (pos, state) in search
+        .previews
+        .iter()
+        .skip(first)
+        .take(rows * cols)
+        .enumerate()
+    {
+        let selected = pos + first == search.selected;
+        let rect = Rect::new(
+            grid.x + (pos % cols) as u16 * cw,
+            grid.y + (pos / cols) as u16 * ch,
+            cw,
+            ch,
+        );
+        let border = Block::bordered()
+            .border_type(BorderType::Rounded)
+            .border_style(if selected { accent } else { muted });
+        let border = if selected { border.title(" ▸ ") } else { border };
+        let view = border.inner(rect);
+        frame.render_widget(border, rect);
+        if let Some(image) = state.current() {
+            let size = image.size();
+            let x = (view.width as i16 - size.width as i16) / 2;
+            let y = (view.height as i16 - size.height as i16) / 2;
+            frame.render_widget(SlicedImage::new(image, SignedPosition::from((x, y))), view);
+        } else {
+            let label = if matches!(state, ImageState::Failed) {
+                "No preview"
+            } else {
+                "Loading…"
+            };
+            frame.render_widget(Line::styled(label, muted).centered(), view);
+        }
+    }
+    let label = if search.note.is_empty() {
+        &search.items[search.selected].title
+    } else {
+        search.note
+    };
+    let count = format!(" {} / {}  ·  ", search.selected + 1, search.items.len());
+    let label = truncate(label, usize::from(detail.width).saturating_sub(width(&count)));
+    frame.render_widget(
+        Line::from(vec![Span::styled(count, accent), Span::raw(label)]),
+        detail,
+    );
 }
 
 /// The forward chooser: a box to type in, and the conversations it could
@@ -1132,6 +1258,7 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
         &[
             ("Enter", "Send"),
             ("Shift+Enter  Ctrl+J", "New line"),
+            ("Ctrl+G", "Search GIFs, then Enter to attach"),
             (":name", "Emoji: :thu then ↑ ↓ and Tab, or finish it as :fire:"),
             ("Drop a file", "Attach it (drag onto the window; several is fine)"),
             ("Ctrl+V", "Attach a picture from the clipboard"),
@@ -2585,6 +2712,7 @@ fn draw_status(frame: &mut Frame, app: &App, area: Rect) {
             ("⏎", "send"),
             ("⇧⏎", "new line"),
             (":name", "emoji"),
+            ("^G", "GIFs"),
             ("tab", "select"),
             ("F1", "help"),
             ("esc", "chats"),
