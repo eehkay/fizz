@@ -4,16 +4,19 @@ mod api;
 mod app;
 mod audio;
 mod bridge;
+mod cards;
 mod changes;
 mod codes;
 mod config;
 mod demo;
 mod emoji;
+mod export;
 mod files;
 mod gifs;
 mod images;
 mod index;
 mod input;
+mod later;
 mod live;
 mod metrics;
 mod model;
@@ -566,7 +569,9 @@ fn snapshot(size: Option<&str>) -> Result<()> {
         app.splash_until = None;
         for name in keys.split_whitespace() {
             let code = match name {
-                "Ctrl+G" => KeyCode::Char('g'),
+                ctrl if ctrl.len() == 6 && ctrl.starts_with("Ctrl+") => {
+                    KeyCode::Char(ctrl.chars().last().unwrap_or(' ').to_ascii_lowercase())
+                }
                 "Enter" => KeyCode::Enter,
                 "Esc" => KeyCode::Esc,
                 "Tab" => KeyCode::Tab,
@@ -582,7 +587,7 @@ fn snapshot(size: Option<&str>) -> Result<()> {
             // Drawn before each key, as it would be: some keys act on
             // what the last frame put where.
             terminal.draw(|frame| ui::draw(frame, &mut app))?;
-            let modifiers = if name == "Ctrl+G" { KeyModifiers::CONTROL } else { KeyModifiers::NONE };
+            let modifiers = if name.starts_with("Ctrl+") { KeyModifiers::CONTROL } else { KeyModifiers::NONE };
             app.on_terminal(Event::Key(KeyEvent::new(code, modifiers)));
         }
     }

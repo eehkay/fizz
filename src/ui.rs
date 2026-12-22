@@ -264,6 +264,134 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     if app.forwarding.is_some() {
         draw_forwarding(frame, app, main);
     }
+    if app.scheduling.is_some() {
+        draw_scheduling(frame, app, main);
+    }
+    if app.schedule_list.is_some() {
+        draw_schedule_list(frame, app, main);
+    }
+}
+
+/// A rounded box in the middle of the screen, with what goes in it.
+fn popup(frame: &mut Frame, theme: &Theme, main: Rect, w: u16, title: &str, lines: Vec<Line>) {
+    let h = (lines.len() as u16 + 4).min(main.height);
+    let area = Rect::new(
+        main.x + main.width.saturating_sub(w) / 2,
+        main.y + main.height.saturating_sub(h) / 2,
+        w.min(main.width),
+        h,
+    );
+    frame.render_widget(Clear, area);
+    let block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(Style::new().fg(theme.accent))
+        .title(Span::styled(
+            format!(" {title} "),
+            Style::new().fg(theme.accent).add_modifier(Modifier::BOLD),
+        ));
+    let inner = block.inner(area).inner(ratatui::layout::Margin::new(2, 1));
+    frame.render_widget(block, area);
+    frame.render_widget(Paragraph::new(lines), inner);
+}
+
+/// "When?", for the message in the box: a line to type a time in, and
+/// what it is taken to mean as it is typed.
+fn draw_scheduling(frame: &mut Frame, app: &mut App, main: Rect) {
+    let Some(typed) = app.scheduling.clone() else { return };
+    let theme = app.theme.clone();
+    let w = main.width.saturating_sub(4).min(60);
+    let inner_w = usize::from(w.saturating_sub(6));
+    let message = app.input.text().split_whitespace().collect::<Vec<_>>().join(" ");
+    let now = Local::now();
+    let muted = Style::new().fg(theme.muted);
+    let meaning = match (app.scheduling_time(), typed.trim().is_empty()) {
+        (Some(at), _) => Line::styled(
+            truncate(
+                &format!(
+                    "{} · {}",
+                    crate::later::describe(at, now, crate::config::settings().appearance.clock == "24h"),
+                    crate::later::until(at, now)
+                ),
+                inner_w,
+            ),
+            Style::new().fg(theme.green).add_modifier(Modifier::BOLD),
+        ),
+        (None, true) => Line::styled(truncate("9am · tomorrow 8:30 · fri 2pm · dec 25 · in 2 hours", inner_w), muted),
+        (None, false) => Line::styled(truncate("Not a time to come, so far", inner_w), Style::new().fg(theme.yellow)),
+    };
+    let lines = vec![
+        Line::styled(truncate(&format!("“{message}”"), inner_w), muted),
+        Line::default(),
+        match typed.is_empty() {
+            true => Line::from(vec![
+                Span::styled("› ▏", Style::new().fg(theme.accent)),
+                Span::styled("when should it go?", muted),
+            ]),
+            false => Line::from(vec![
+                Span::styled("› ", Style::new().fg(theme.accent)),
+                Span::styled(typed, Style::new().fg(theme.bright).add_modifier(Modifier::BOLD)),
+                Span::styled("▏", Style::new().fg(theme.accent)),
+            ]),
+        },
+        Line::default(),
+        meaning,
+        Line::default(),
+        Line::styled(truncate("The Mac sends it, so Fizz need not be open.", inner_w), muted),
+    ];
+    popup(frame, &theme, main, w, "Send later", lines);
+}
+
+/// What is waiting to be sent, soonest first, with any that failed.
+fn draw_schedule_list(frame: &mut Frame, app: &mut App, main: Rect) {
+    let Some(index) = app.schedule_list else { return };
+    let theme = app.theme.clone();
+    let w = main.width.saturating_sub(4).min(64);
+    let inner_w = usize::from(w.saturating_sub(6));
+    let muted = Style::new().fg(theme.muted);
+    let now = Local::now();
+    let clock24 = crate::config::settings().appearance.clock == "24h";
+    let chosen = index.min(app.scheduled.len().saturating_sub(1));
+    let mut lines = Vec::new();
+    if app.scheduled.is_empty() {
+        lines.push(Line::styled("Nothing is waiting to be sent.", Style::new().fg(theme.text)));
+        lines.push(Line::default());
+        for row in textwrap::wrap("To send a message later, type it and press Ctrl+L instead of Enter.", inner_w.max(10)) {
+            lines.push(Line::styled(row.into_owned(), muted));
+        }
+    }
+    // As many as fit, keeping the highlighted one in view.
+    let room = usize::from(main.height.saturating_sub(6) / 2).max(1);
+    let first = chosen.saturating_sub(room - 1);
+    for (i, item) in app.scheduled.iter().enumerate().skip(first).take(room) {
+        let on = i == chosen;
+        let failed = item.status == crate::later::Status::Failed;
+        let when = match failed {
+            true => "Not sent".to_string(),
+            false => crate::later::describe(local(item.at), now, clock24),
+        };
+        let who = truncate(&app.title_for(&item.chat), inner_w.saturating_sub(width(&when) + 5));
+        let gap = inner_w.saturating_sub(2 + width(&when) + 2 + width(&who));
+        let bar = Style::new().fg(theme.accent);
+        let back = |style: Style| if on { style.bg(theme.surface) } else { style };
+        lines.push(Line::from(vec![
+            Span::styled(if on { "▌ " } else { "  " }, bar),
+            Span::styled(
+                when,
+                back(Style::new().fg(if failed { theme.red } else { theme.bright }).add_modifier(Modifier::BOLD)),
+            ),
+            Span::styled(format!("  {who}{}", pad(gap)), back(Style::new().fg(theme.text))),
+        ]));
+        let detail = match (&item.error, failed) {
+            (Some(error), true) => format!("{} · {error}", item.text),
+            _ => item.text.clone(),
+        };
+        let detail = truncate(&detail.split_whitespace().collect::<Vec<_>>().join(" "), inner_w.saturating_sub(4));
+        lines.push(Line::from(vec![
+            Span::styled(if on { "▌ " } else { "  " }, bar),
+            Span::styled(format!("  {detail}{}", pad(inner_w.saturating_sub(4 + width(&detail)))), back(muted)),
+        ]));
+    }
+    popup(frame, &theme, main, w, "Scheduled", lines);
 }
 
 fn draw_gifs(frame: &mut Frame, app: &mut App) {
@@ -1245,6 +1373,8 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
             ("m", "Mute: no notifications, and left out of the unread count; m again unmutes"),
             ("u", "Mark unread, to come back to; on an unread one, mark it read"),
             ("←  Backspace", "Out of a folder, back to all conversations"),
+            ("E", "Export: write the whole conversation to a file in Downloads (capital E)"),
+            ("S", "Scheduled: what is waiting to be sent later; x takes one back (capital S)"),
             ("D", "Delete the conversation everywhere (capital D; asks first)"),
             ("/", "Search: conversations and contacts by name or number, and messages by their words; Tab jumps between the sections"),
             ("G", "New group: type a name, Enter adds them; then Enter on \"Start the group\""),
@@ -1259,12 +1389,14 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
             ("Enter", "Send"),
             ("Shift+Enter  Ctrl+J", "New line"),
             ("Ctrl+G", "Search GIFs, then Enter to attach"),
+            ("Ctrl+T", "Record a voice message: Enter stops and attaches it, Esc discards (needs ffmpeg)"),
+            ("Ctrl+L", "Send later: type when (9am, tomorrow 8:30, fri 2pm, in 2 hours); on an empty box, list what is waiting"),
             (":name", "Emoji: :thu then ↑ ↓ and Tab, or finish it as :fire:"),
             ("Drop a file", "Attach it (drag onto the window; several is fine)"),
             ("Ctrl+V", "Attach a picture from the clipboard"),
             ("Backspace", "On an empty box: remove the last attached file"),
             ("Ctrl+W  Ctrl+U", "Delete a word, or everything typed"),
-            ("Ctrl+R", "Try again with a message that failed to send"),
+            ("Ctrl+R", "Try again with a message that failed to send, or pictures the server was too slow with"),
             ("← → ↑ ↓", "Move through what you are typing (Ctrl+← → by word)"),
             ("PgUp PgDn", "Scroll the conversation; ↑ ↓ too when the box is empty"),
             ("Tab", "Select messages, pictures and files"),
@@ -1277,8 +1409,9 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
             ("↑ ↓  or  j k", "Move between messages, pictures and files"),
             ("Enter", "Open the picture, video or file, or the link in a message"),
             ("Enter", "On a voice message: play it here. Enter or Esc stops it; o opens it in another app"),
+            ("Enter", "On a location: open the map. On a contact card: open it"),
             ("s", "Save the picture or file to Downloads"),
-            ("c", "Copy the message's text (y works too)"),
+            ("c", "Copy the message's text, or what a contact card or location says (y works too)"),
             ("C", "Copy one piece of it: a code, link, email, phone number or reference (capital C; a list opens if there are several)"),
             ("R", "Reply to that message (capital R, or a)"),
             ("r", "React: pick a tapback (needs the server's Private API helper)"),
@@ -1861,6 +1994,17 @@ fn draw_convo(frame: &mut Frame, app: &mut App, area: Rect) {
             format!(" ↳ Replying to {} · Esc cancels ", truncate(what, room.max(10))),
             Style::new().fg(theme.accent).add_modifier(Modifier::BOLD),
         ));
+    } else if let Some(next) = app.waiting_here().first() {
+        // Something is waiting to go to this conversation: say when.
+        let count = app.waiting_here().len();
+        let when = crate::later::inline(local(next.at), Local::now(), crate::config::settings().appearance.clock == "24h");
+        let text = match count {
+            1 => format!(" ◷ Sending {when} · Ctrl+L "),
+            n => format!(" ◷ {n} scheduled, next {when} · Ctrl+L "),
+        };
+        if width(&text) + 4 <= usize::from(input_area.width) {
+            block = block.title(Span::styled(text, Style::new().fg(theme.muted)));
+        }
     }
     let mut inner = block.inner(input_area).inner(ratatui::layout::Margin::new(1, 0));
     frame.render_widget(block, input_area);
@@ -1870,7 +2014,15 @@ fn draw_convo(frame: &mut Frame, app: &mut App, area: Rect) {
     }
     inner.y += chip_rows.min(inner.height);
     inner.height = inner.height.saturating_sub(chip_rows);
-    if app.input.is_empty() {
+    if let Some(recording) = &app.recording {
+        // The box is the recorder while one is running.
+        let at = audio::clock(recording.elapsed());
+        let line = Line::from(vec![
+            Span::styled(format!("● Recording  {at}"), Style::new().fg(theme.red).add_modifier(Modifier::BOLD)),
+            Span::styled("   Enter attaches it · Esc discards", Style::new().fg(theme.muted)),
+        ]);
+        frame.render_widget(Paragraph::new(line), inner);
+    } else if app.input.is_empty() {
         let hint = if chip_rows > 0 {
             "Add a message, or press Enter to send".to_string()
         } else {
@@ -2030,7 +2182,7 @@ fn draw_convo(frame: &mut Frame, app: &mut App, area: Rect) {
         }
     }
 
-    if focused {
+    if focused && app.recording.is_none() && app.scheduling.is_none() {
         let first = cy.saturating_sub(input_rows - 1);
         frame.set_cursor_position(Position::new(
             inner.x + cx.min(inner.width.saturating_sub(1)),
@@ -2049,6 +2201,12 @@ fn attachment_chips(app: &App, w: usize) -> Vec<Line<'static>> {
         .iter()
         .take(if files.len() > SHOWN { SHOWN - 1 } else { SHOWN })
         .map(|path| {
+            if let Some(length) = app.voice_files.get(path) {
+                return Line::from(Span::styled(
+                    format!(" ▶ Voice message  {} ", audio::clock(*length)),
+                    style,
+                ));
+            }
             let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
             let size = std::fs::metadata(path).map(|m| file_size(m.len())).unwrap_or_default();
             let name = truncate(name, w.saturating_sub(width(&size) + 8));
@@ -2491,6 +2649,17 @@ fn build_items(app: &App, chat: &Chat, convo: &Convo, w: u16) -> Vec<Item> {
             let label = match (attachment.is_image(), state) {
                 (true, Some(ImageState::Loading)) | (true, None) => "◌ Loading photo…".to_string(),
                 _ if attachment.is_audio() => sound_label(app, message, attachment, bubble_max),
+                // A contact card or a location says who or where it is,
+                // once it has been read.
+                _ if app.card(&attachment.guid).is_some() => {
+                    app.card(&attachment.guid).map(crate::cards::Card::label).unwrap_or_default()
+                }
+                _ if crate::cards::is_location(attachment) => "◎ Location".to_string(),
+                _ if crate::cards::is_card(attachment) => {
+                    let name = attachment.name();
+                    let name = name.strip_suffix(".vcf").unwrap_or(name);
+                    format!("☺ {}", truncate(name, bubble_max.saturating_sub(6)))
+                }
                 _ => {
                     let icon = match attachment.mime_type.as_deref().unwrap_or("") {
                         m if m.starts_with("image/") => "▨",
@@ -2662,6 +2831,14 @@ fn draw_status(frame: &mut Frame, app: &App, area: Rect) {
         &[("type", "search"), ("↑↓", "move"), ("tab", "next section"), ("⏎", "open"), ("^U", "clear"), ("esc", "close")]
     } else if app.deleting.is_some() {
         &[("D", "delete for good"), ("any other key", "cancel")]
+    } else if app.recording.is_some() {
+        &[("⏎", "stop and attach"), ("esc", "discard")]
+    } else if app.scheduling.is_some() {
+        &[("type", "a time"), ("⏎", "schedule it"), ("esc", "cancel")]
+    } else if app.schedule_list.is_some() && app.scheduled.is_empty() {
+        &[("esc", "close")]
+    } else if app.schedule_list.is_some() {
+        &[("↑↓", "choose"), ("x", "take it back"), ("⏎", "open the conversation"), ("esc", "close")]
     } else if app.forwarding.is_some() {
         &[("type", "a name"), ("↑↓", "choose"), ("⏎", "forward there"), ("esc", "cancel")]
     } else if app.filing.is_some() {
@@ -2697,6 +2874,10 @@ fn draw_status(frame: &mut Frame, app: &App, area: Rect) {
         &[("↑↓", "select"), ("R", "reply"), ("r", "react"), ("c", "copy"), ("C", "copy a part"), ("f", "forward"), ("?", "help")]
     } else if app.focus == Focus::Browse && app.selected_text().is_some() {
         &[("↑↓", "select"), ("R", "reply"), ("r", "react"), ("c", "copy"), ("e", "edit"), ("u", "unsend"), ("f", "forward"), ("?", "help")]
+    } else if app.focus == Focus::Browse && app.selected_card().is_some_and(|c| c.link().is_some()) {
+        &[("↑↓", "select"), ("⏎", "open the map"), ("c", "copy"), ("C", "copy a part"), ("R", "reply"), ("f", "forward"), ("?", "help")]
+    } else if app.focus == Focus::Browse && app.selected_card().is_some() {
+        &[("↑↓", "select"), ("⏎", "open"), ("c", "copy"), ("C", "copy a part"), ("s", "save"), ("R", "reply"), ("f", "forward"), ("?", "help")]
     } else if app.focus == Focus::Browse && app.selected_playing() {
         &[("⏎", "stop"), ("↑↓", "select"), ("s", "save"), ("R", "reply"), ("r", "react"), ("?", "help")]
     } else if app.focus == Focus::Browse && app.selected_audio() {
@@ -2713,6 +2894,8 @@ fn draw_status(frame: &mut Frame, app: &App, area: Rect) {
             ("⇧⏎", "new line"),
             (":name", "emoji"),
             ("^G", "GIFs"),
+            ("^T", "record"),
+            ("^L", "send later"),
             ("tab", "select"),
             ("F1", "help"),
             ("esc", "chats"),

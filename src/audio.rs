@@ -227,6 +227,140 @@ impl Drop for Playing {
     }
 }
 
+// ----- recording a voice message ----------------------------------------
+
+/// Where `ffmpeg` listens for the microphone, best first.
+#[cfg(target_os = "linux")]
+const MICROPHONES: [(&str, &str); 2] = [("pulse", "default"), ("alsa", "default")];
+#[cfg(target_os = "macos")]
+const MICROPHONES: [(&str, &str); 1] = [("avfoundation", ":default")];
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+const MICROPHONES: [(&str, &str); 0] = [];
+
+/// The shortest recording worth keeping: less is a slip of the finger.
+const SHORTEST: Duration = Duration::from_millis(700);
+
+/// Start `ffmpeg` recording to `path` from the `from`th microphone on.
+/// MP3, because that is what the server turns into a voice message.
+fn record(path: &Path, from: usize) -> Option<(Child, usize)> {
+    MICROPHONES.iter().enumerate().skip(from).find_map(|(index, (format, device))| {
+        Command::new("ffmpeg")
+            .args(["-hide_banner", "-loglevel", "error", "-f", format, "-i", device])
+            .args(["-ac", "1", "-ar", "44100", "-c:a", "libmp3lame", "-b:a", "64k", "-f", "mp3", "-y"])
+            .arg(path)
+            // It is told to finish through here.
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .ok()
+            .map(|child| (child, index))
+    })
+}
+
+/// A voice message being recorded. Dropping it throws the recording away.
+pub struct Recording {
+    /// Where it is being written; removed with this unless handed over.
+    path: Option<tempfile::TempPath>,
+    /// The recorder; `None` when going through the motions without a
+    /// microphone, as the snapshot and the tests do.
+    child: Option<(Child, usize)>,
+    started: Instant,
+}
+
+impl Recording {
+    /// Start recording. `silent` records nothing and only keeps time.
+    pub fn start(silent: bool) -> Result<Recording, String> {
+        let dir = cache_dir().join("recordings");
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let path = tempfile::Builder::new()
+            .prefix("voice-")
+            .suffix(".mp3")
+            .tempfile_in(&dir)
+            .map_err(|e| e.to_string())?
+            .into_temp_path();
+        let child = match silent {
+            true => None,
+            false => Some(record(&path, 0).ok_or_else(|| {
+                match MICROPHONES.is_empty() {
+                    true => "Recording is not available on this system".to_string(),
+                    false => "Recording needs ffmpeg installed".to_string(),
+                }
+            })?),
+        };
+        Ok(Recording { path: Some(path), child, started: Instant::now() })
+    }
+
+    pub fn elapsed(&self) -> Duration {
+        self.started.elapsed()
+    }
+
+    /// Whether it is still recording. A recorder that gives up at once
+    /// (no such microphone, most likely) is swapped for the next way of
+    /// listening; false once there is none left.
+    pub fn check(&mut self) -> bool {
+        let Some((child, index)) = &mut self.child else {
+            return true;
+        };
+        if matches!(child.try_wait(), Ok(None)) {
+            return true;
+        }
+        if self.started.elapsed() > Duration::from_secs(2) {
+            return false;
+        }
+        let Some(path) = &self.path else {
+            return false;
+        };
+        match record(path, *index + 1) {
+            Some(next) => {
+                self.child = Some(next);
+                self.started = Instant::now();
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Stop, and hand over the recording and how long it runs.
+    pub fn finish(mut self) -> Result<(tempfile::TempPath, Duration), String> {
+        let length = self.started.elapsed();
+        if let Some((mut child, _)) = self.child.take() {
+            use std::io::Write;
+            // `q` is how ffmpeg is asked to finish the file properly.
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = stdin.write_all(b"q");
+            }
+            let asked = Instant::now();
+            while matches!(child.try_wait(), Ok(None)) {
+                if asked.elapsed() > Duration::from_secs(3) {
+                    let _ = child.kill();
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            let _ = child.wait();
+            let recorded = self.path.as_ref().and_then(|p| std::fs::metadata(p).ok()).map_or(0, |m| m.len());
+            if recorded == 0 {
+                return Err("Nothing was recorded: is there a microphone?".into());
+            }
+        }
+        if length < SHORTEST {
+            return Err("Too short to send: hold on a little longer".into());
+        }
+        let path = self.path.take().ok_or("The recording has gone")?;
+        Ok((path, length))
+    }
+}
+
+impl Drop for Recording {
+    fn drop(&mut self) {
+        if let Some((child, _)) = &mut self.child {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
 // ----- the demo's voice message -----------------------------------------
 
 /// How long the demo's voice message runs.
@@ -306,6 +440,21 @@ mod tests {
         let samples = (wav.len() - 44) / 2;
         assert_eq!(samples, 44_100 * DEMO_LENGTH.as_secs() as usize);
         assert!(wav.starts_with(b"RIFF"));
+    }
+
+    #[test]
+    fn recording_without_a_microphone_keeps_time_and_refuses_a_slip() {
+        let mut recording = Recording::start(true).unwrap();
+        assert!(recording.check());
+        assert!(recording.finish().is_err(), "too short to be meant");
+        let recording = Recording::start(true).unwrap();
+        std::thread::sleep(SHORTEST + Duration::from_millis(20));
+        let (path, length) = recording.finish().unwrap();
+        assert!(length >= SHORTEST && path.to_string_lossy().ends_with(".mp3"));
+        assert!(path.is_file(), "kept until it is sent or dropped");
+        let kept = path.to_path_buf();
+        drop(path);
+        assert!(!kept.exists());
     }
 
     #[test]

@@ -114,6 +114,34 @@ impl Builder {
         self
     }
 
+    /// A place shared from Maps.
+    fn location(&mut self, ago: i64, from: Option<&str>, name: &str) -> &mut Self {
+        let mut m = self.base(ago, from);
+        m.attachments = vec![Attachment {
+            guid: format!("demo-place-{name}"),
+            mime_type: Some("text/x-vlocation".into()),
+            transfer_name: Some(format!("{name}.loc.vcf")),
+            total_bytes: Some(412),
+            ..Attachment::default()
+        }];
+        self.messages.push(m);
+        self
+    }
+
+    /// Somebody's contact card.
+    fn contact(&mut self, ago: i64, from: Option<&str>, name: &str) -> &mut Self {
+        let mut m = self.base(ago, from);
+        m.attachments = vec![Attachment {
+            guid: format!("demo-card-{name}"),
+            mime_type: Some("text/vcard".into()),
+            transfer_name: Some(format!("{name}.vcf")),
+            total_bytes: Some(2_140),
+            ..Attachment::default()
+        }];
+        self.messages.push(m);
+        self
+    }
+
     /// An inline reply to the message `back` places before the latest.
     fn reply(&mut self, ago: i64, from: Option<&str>, back: usize, text: &str) -> &mut Self {
         let origin = self.messages[self.messages.len() - 1 - back].guid.clone();
@@ -204,6 +232,7 @@ pub fn data() -> (
         .photo(2 * HOUR, Some(priya), "lake", "")
         .gif(118 * MINUTE, Some(theo), "sunrise")
         .say(2 * HOUR - MINUTE, Some(priya), "Found the spot from last year")
+        .location(117 * MINUTE, Some(priya), "Lakeside picnic area")
         .say(95 * MINUTE, Some(theo), "Perfect. Same picnic table?")
         .say(90 * MINUTE, Some(priya), "Same one");
     convos.push((vec![theo, priya], Some("Weekend Crew"), b));
@@ -215,6 +244,7 @@ pub fn data() -> (
             Some(sam),
             "Not yet. Chase the agent: leasing@example.com or 702-555-0142, reference LR-20418",
         )
+        .contact(29 * HOUR - MINUTE, Some(sam), "Noor Haddad")
         .file(5 * HOUR, Some(sam), "Lease-Renewal-2026.pdf", 482_113)
         .say(5 * HOUR - MINUTE, Some(sam), "Just sent it. Page 4 is the only change.");
     b.messages.last_mut().unwrap().date_read = None;
@@ -269,6 +299,26 @@ pub fn data() -> (
     }
     chats.sort_by_key(|c| std::cmp::Reverse(c.last_activity()));
     (chats, by_chat, contacts)
+}
+
+/// What the demo's contact card and shared location say, as if their
+/// files had been read.
+pub fn card(guid: &str) -> Option<crate::cards::Card> {
+    use crate::cards::Card;
+    match guid {
+        "demo-place-Lakeside picnic area" => Some(Card::Location {
+            name: Some("Lakeside picnic area".into()),
+            at: Some((39.0968, -120.0324)),
+            link: "https://maps.apple.com/?ll=39.0968,-120.0324&q=Lakeside%20picnic%20area".into(),
+        }),
+        "demo-card-Noor Haddad" => Some(Card::Contact {
+            name: "Noor Haddad".into(),
+            organization: Some("Ridgeline Leasing".into()),
+            phones: vec!["+1 (555) 010-0006".into()],
+            emails: vec!["noor@example.com".into()],
+        }),
+        _ => None,
+    }
 }
 
 /// The demo's address book, for trying "new message".

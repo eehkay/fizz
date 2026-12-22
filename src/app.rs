@@ -13,11 +13,13 @@ use tokio::sync::Semaphore;
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::api::Api;
-use crate::audio::{self, AudioState, Clip, Playing};
+use crate::audio::{self, AudioState, Clip, Playing, Recording};
+use crate::cards::{self, Card, CardState};
 use crate::emoji;
 use crate::files::{self, Then};
 use crate::images::{self, ImageState};
 use crate::input::Input;
+use crate::later::{self, Scheduled};
 use crate::metrics::{self, Usage};
 use crate::pieces::Piece;
 use crate::model::{
@@ -137,6 +139,29 @@ pub enum AppEvent {
     Audio {
         guid: String,
         result: Result<Clip, String>,
+    },
+    /// A contact card or shared location has been read (or could not be).
+    Card {
+        guid: String,
+        result: Result<Card, String>,
+    },
+    /// Every message of a conversation, fetched to be written to a file.
+    Exported {
+        chat: String,
+        result: Result<Vec<Message>, String>,
+    },
+    /// What the server is holding to send later.
+    Scheduled(Result<Vec<Scheduled>, String>),
+    /// A message has been left with the server to send later (or refused).
+    ScheduleSet {
+        chat: String,
+        text: String,
+        result: Result<Scheduled, String>,
+    },
+    /// A message that was to be sent later has been taken back.
+    Unscheduled {
+        id: i64,
+        result: Result<(), String>,
     },
     Theme(Theme),
     /// The answer to "is there already a chat with this person?".
@@ -303,6 +328,11 @@ impl Convo {
                 .cloned(),
         );
         kept
+    }
+
+    /// Every message loaded, tapbacks included.
+    fn everything(&self) -> Vec<Message> {
+        self.messages.iter().chain(&self.reaction_events).cloned().collect()
     }
 
     fn upsert(list: &mut Vec<Message>, message: Message) -> bool {
@@ -534,16 +564,36 @@ pub struct App {
     pub playing: Option<Playing>,
     /// One asked for before it had arrived, to play as soon as it does.
     play_when_ready: Option<String>,
-    /// Go through the motions of playing without making a sound: for the
+    /// Go through the motions of playing and recording without a sound
+    /// or a microphone, and of opening a map without a browser: for the
     /// snapshot and the tests.
     pub silent: bool,
+    /// Contact cards and shared locations seen this run, by attachment.
+    pub cards: HashMap<String, CardState>,
+    /// The voice message being recorded, if one is.
+    pub recording: Option<Recording>,
+    /// Recordings waiting to be sent, and how long each runs.
+    pub voice_files: HashMap<PathBuf, Duration>,
+    /// Conversations being written out to a file.
+    exporting: HashSet<String>,
+    /// Where exports go, when it is not the downloads folder.
+    pub export_to: Option<PathBuf>,
+    /// Messages waiting to be sent later, soonest first, and any that
+    /// could not be sent.
+    pub scheduled: Vec<Scheduled>,
+    /// The time being typed for the message in the box, while asking.
+    pub scheduling: Option<String>,
+    /// The list of what is waiting to be sent, and the row highlighted.
+    pub schedule_list: Option<usize>,
+    last_schedule_check: Instant,
     pub input: Input,
     drafts: HashMap<String, String>,
     /// Which row of the emoji popup is highlighted, and whether Esc hid it.
     pub emoji_index: usize,
     emoji_hidden: bool,
     pub gifs: Option<crate::gifs::Search>,
-    // Own just the temporary GIFs, including those in drafts and failed sends.
+    // Own just the temporary files (GIFs and recordings), including those
+    // in drafts and failed sends.
     gif_files: HashMap<PathBuf, tempfile::TempPath>,
     /// Files that will go out with the next send.
     pub pending_files: Vec<PathBuf>,
@@ -567,6 +617,9 @@ pub struct App {
     read_checks: HashMap<String, (Instant, u32)>,
     /// Fizz's database, for the small things written as you go.
     store: Option<rusqlite::Connection>,
+    /// Pictures the server took too long over, and when (milliseconds).
+    /// They are not asked for again for [`SLOW_FOR_MS`], or until `Ctrl+R`.
+    slow_pictures: HashMap<String, i64>,
     /// Whether the server can be told a chat was read.
     helper: bool,
     /// Chats already marked read on the server this run, with the newest
@@ -666,6 +719,7 @@ impl App {
             last_code: None,
             codes_seen: HashSet::new(),
             started_ms: chrono::Utc::now().timestamp_millis(),
+            slow_pictures: HashMap::new(),
             can_make_stills: false,
             cursor: None,
             open: None,
@@ -717,6 +771,15 @@ impl App {
             playing: None,
             play_when_ready: None,
             silent: cfg!(test),
+            cards: HashMap::new(),
+            recording: None,
+            voice_files: HashMap::new(),
+            exporting: HashSet::new(),
+            export_to: None,
+            scheduled: Vec::new(),
+            scheduling: None,
+            schedule_list: None,
+            last_schedule_check: Instant::now(),
             input: Input::default(),
             drafts: HashMap::new(),
             emoji_index: 0,
@@ -815,12 +878,11 @@ impl App {
         }
         self.can_make_stills = images::can_make_stills();
         self.fetch_chats(false);
+        self.refresh_scheduled();
         if let Some(api) = self.api.clone() {
             let tx = self.tx.clone();
             tokio::spawn(async move {
-                if let Ok(contacts) = api.contacts().await {
-                    let _ = tx.send(AppEvent::Contacts(contacts));
-                }
+                tokio::spawn(keep_contacts(api.clone(), tx.clone(), None));
                 // Every chat's name and members, a thousand at a time.
                 const PAGE: usize = 1000;
                 for page in 0..200 {
@@ -887,10 +949,13 @@ impl App {
             if let Ok(info) = api.server_info().await {
                 let _ = tx.send(AppEvent::Info(info));
             }
-            if let Ok(contacts) = api.contacts().await {
-                let _ = tx.send(AppEvent::Contacts(contacts));
-            }
         });
+        // It runs for days, so names are asked for again now and then.
+        tokio::spawn(keep_contacts(
+            self.api.clone().expect("checked above"),
+            self.tx.clone(),
+            Some(Duration::from_secs(60 * 60)),
+        ));
         self.fetch_chats(false);
     }
 
@@ -910,6 +975,16 @@ impl App {
             }
             self.seen = crate::store::seen(conn);
             self.filed = crate::store::filed(conn);
+            let now = chrono::Utc::now().timestamp_millis();
+            self.slow_pictures = crate::store::state(conn, SLOW_PICTURES)
+                .unwrap_or_default()
+                .lines()
+                .filter_map(|line| {
+                    let (guid, at) = line.split_once('\t')?;
+                    Some((guid.to_string(), at.parse().ok()?))
+                })
+                .filter(|(_, at)| now - at < SLOW_FOR_MS)
+                .collect();
         }
         self.reload_flags();
         self.rebuild_folders();
@@ -2073,6 +2148,9 @@ impl App {
         self.reacting = None;
         self.copying = None;
         self.unsending = None;
+        self.scheduling = None;
+        // A recording is for the conversation it was started in.
+        self.recording = None;
     }
 
     pub fn open_chat(&mut self, guid: &str) {
@@ -2112,6 +2190,7 @@ impl App {
             self.stop_playing();
             // One that could not be fetched gets another go on coming back.
             self.audio.retain(|_, state| !matches!(state, AudioState::Failed));
+            self.cards.retain(|_, state| !matches!(state, CardState::Failed));
         }
         self.mark_seen(guid);
         self.recent_opens.retain(|g| g != guid);
@@ -2446,6 +2525,7 @@ impl App {
             return;
         }
         self.request_audio();
+        self.request_cards();
         let Some(convo) = self.open.as_ref().and_then(|g| self.convos.get(g)) else {
             return;
         };
@@ -2483,6 +2563,12 @@ impl App {
                 self.gif_budget -= 1;
             }
             let guid = attachment.guid.clone();
+            // The server hung on this one not long ago: asking again would
+            // only hold up the pictures behind it.
+            if self.is_slow(&guid) {
+                self.images.insert(guid, ImageState::Failed);
+                continue;
+            }
             match self.api.clone() {
                 Some(api) => {
                     self.images.insert(guid, ImageState::Loading);
@@ -2535,6 +2621,403 @@ impl App {
                     self.audio.insert(guid, AudioState::Ready(audio::demo_clip()));
                 }
             }
+        }
+    }
+
+    /// Read the open conversation's contact cards and locations ahead of
+    /// being asked, so each row can say who or where it is.
+    fn request_cards(&mut self) {
+        let Some(convo) = self.open.as_ref().and_then(|g| self.convos.get(g)) else {
+            return;
+        };
+        let wanted: Vec<Attachment> = convo
+            .messages
+            .iter()
+            .filter(|m| !m.pending)
+            .flat_map(|m| &m.attachments)
+            .filter(|a| !a.is_plugin_payload() && cards::is_card(a))
+            .filter(|a| a.total_bytes.is_none_or(|bytes| bytes <= cards::AHEAD_LIMIT))
+            .filter(|a| !self.cards.contains_key(&a.guid))
+            .cloned()
+            .collect();
+        for attachment in wanted {
+            let guid = attachment.guid.clone();
+            match self.api.clone() {
+                Some(api) => {
+                    self.cards.insert(guid, CardState::Loading);
+                    cards::fetch(api, attachment, self.image_limit.clone(), self.tx.clone());
+                }
+                None => {
+                    let state = crate::demo::card(&guid).map_or(CardState::Failed, CardState::Ready);
+                    self.cards.insert(guid, state);
+                }
+            }
+        }
+    }
+
+    /// The card or location an attachment turned out to be, once read.
+    pub fn card(&self, guid: &str) -> Option<&Card> {
+        match self.cards.get(guid) {
+            Some(CardState::Ready(card)) => Some(card),
+            _ => None,
+        }
+    }
+
+    /// The selection, when it is a contact card or a location.
+    pub fn selected_card(&self) -> Option<&Card> {
+        self.card(self.selected.as_deref()?)
+    }
+
+    /// Enter or a click on a shared location: open the map.
+    fn open_map(&mut self, link: &str) {
+        if self.silent {
+            return self.set_status(format!("Opened {link}"));
+        }
+        match files::open(link) {
+            Ok(()) => self.set_status("Opened the map".into()),
+            Err(e) => self.set_status(format!("{e:#}")),
+        }
+    }
+
+    // ----- recording a voice message --------------------------------------
+
+    /// Ctrl+T while writing: start recording a voice message, or stop and
+    /// attach the one being recorded. Nothing is sent until Enter.
+    fn toggle_recording(&mut self) {
+        if let Some(recording) = self.recording.take() {
+            return self.keep_recording(recording);
+        }
+        if self.open.is_none() || self.editing.is_some() {
+            return self.set_status("Open a conversation and finish editing first".into());
+        }
+        // Not into its own microphone.
+        self.stop_playing();
+        match Recording::start(self.silent) {
+            Ok(recording) => {
+                self.recording = Some(recording);
+                self.status = None;
+            }
+            Err(e) => self.set_status(e),
+        }
+    }
+
+    /// Stop recording and attach what was recorded.
+    fn keep_recording(&mut self, recording: Recording) {
+        match recording.finish() {
+            Ok((file, length)) => {
+                let path = file.to_path_buf();
+                self.gif_files.insert(path.clone(), file);
+                self.voice_files.insert(path.clone(), length);
+                self.attach(vec![path]);
+                self.set_status(format!(
+                    "Voice message attached ({}): Enter sends it, Backspace removes it",
+                    audio::clock(length)
+                ));
+            }
+            Err(e) => self.set_status(e),
+        }
+    }
+
+    /// A key while recording: Enter keeps it, Esc throws it away.
+    fn on_recording_key(&mut self, key: KeyEvent) {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        match key.code {
+            KeyCode::Esc => {
+                self.recording = None;
+                self.set_status("Recording discarded".into());
+            }
+            KeyCode::Enter => self.toggle_recording(),
+            KeyCode::Char('t') if ctrl => self.toggle_recording(),
+            _ => {}
+        }
+    }
+
+    /// Notice a recorder that gave up, and stop one left running.
+    fn check_recording(&mut self) {
+        let Some(recording) = &mut self.recording else {
+            return;
+        };
+        if !recording.check() {
+            self.recording = None;
+            return self.set_status("Couldn't record: no microphone could be opened".into());
+        }
+        if recording.elapsed() > Duration::from_secs(10 * 60)
+            && let Some(recording) = self.recording.take()
+        {
+            self.keep_recording(recording);
+        }
+    }
+
+    // ----- sending later --------------------------------------------------
+
+    fn clock24() -> bool {
+        crate::config::settings().appearance.clock == "24h"
+    }
+
+    fn when(at: i64) -> String {
+        use chrono::TimeZone;
+        let now = chrono::Local::now();
+        let at = chrono::Local.timestamp_millis_opt(at).single().unwrap_or(now);
+        later::inline(at, now, Self::clock24())
+    }
+
+    /// Ask the server what it is holding to send later.
+    fn refresh_scheduled(&mut self) {
+        self.last_schedule_check = Instant::now();
+        let Some(api) = self.api.clone() else { return };
+        let tx = self.tx.clone();
+        tokio::spawn(async move {
+            let result = api.scheduled().await.map_err(|e| e.to_string());
+            let _ = tx.send(AppEvent::Scheduled(result));
+        });
+    }
+
+    fn sort_scheduled(&mut self) {
+        self.scheduled.retain(Scheduled::outstanding);
+        self.scheduled.sort_by_key(|s| s.at);
+    }
+
+    /// The messages waiting to go in the open conversation, soonest first.
+    pub fn waiting_here(&self) -> Vec<&Scheduled> {
+        let Some(open) = self.open.as_deref() else {
+            return Vec::new();
+        };
+        self.scheduled
+            .iter()
+            .filter(|s| s.chat == open && s.status != later::Status::Failed)
+            .collect()
+    }
+
+    /// Ctrl+L while writing: ask when to send what is in the box. With
+    /// the box empty, show what is waiting to go instead.
+    fn start_scheduling(&mut self) {
+        let Some(chat) = self.open.clone() else { return };
+        if self.input.text().trim().is_empty() && self.pending_files.is_empty() {
+            return self.show_scheduled();
+        }
+        let refusal = if self.editing.is_some() {
+            Some("Finish editing first")
+        } else if chat.starts_with("new:") {
+            Some("A new conversation starts with a message sent now")
+        } else if !self.pending_files.is_empty() {
+            Some("Only text can be sent later: send the files now, or remove them")
+        } else if self.replying.is_some() {
+            Some("A reply can't be sent later: Esc makes it an ordinary message")
+        } else if self.input.text().trim().is_empty() {
+            Some("Type the message first")
+        } else {
+            None
+        };
+        match refusal {
+            Some(why) => self.set_status(why.into()),
+            None => self.scheduling = Some(String::new()),
+        }
+    }
+
+    /// The moment the time typed so far means, if it can be read.
+    pub fn scheduling_time(&self) -> Option<chrono::DateTime<chrono::Local>> {
+        later::parse(self.scheduling.as_deref()?, chrono::Local::now())
+    }
+
+    fn on_scheduling_key(&mut self, key: KeyEvent) {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let Some(typed) = &mut self.scheduling else { return };
+        match key.code {
+            KeyCode::Esc => self.scheduling = None,
+            KeyCode::Backspace => {
+                typed.pop();
+            }
+            KeyCode::Char('u') if ctrl => typed.clear(),
+            KeyCode::Char(c) if !ctrl => typed.push(c),
+            KeyCode::Enter => match self.scheduling_time() {
+                Some(at) => self.schedule(at.timestamp_millis()),
+                None => self.set_status(
+                    "Couldn't read that as a time to come: try 9am, tomorrow 8:30, fri 2pm or in 2 hours".into(),
+                ),
+            },
+            _ => {}
+        }
+    }
+
+    /// Leave what is in the message box to be sent at `at`.
+    fn schedule(&mut self, at: i64) {
+        self.scheduling = None;
+        let Some(chat) = self.open.clone() else { return };
+        let text = self.input.text().trim().to_string();
+        if text.is_empty() {
+            return;
+        }
+        self.input.clear();
+        match self.api.clone() {
+            Some(api) => {
+                self.set_status(format!("Scheduling for {}…", Self::when(at)));
+                let tx = self.tx.clone();
+                tokio::spawn(async move {
+                    // What was asked for is known, whatever the reply
+                    // leaves out.
+                    let result = api
+                        .schedule(&chat, &text, at)
+                        .await
+                        .map(|made| Scheduled { chat: chat.clone(), text: text.clone(), at, ..made })
+                        .map_err(|e| e.to_string());
+                    let _ = tx.send(AppEvent::ScheduleSet { chat, text, result });
+                });
+            }
+            None => {
+                self.temp_counter += 1;
+                let made = Scheduled {
+                    id: -(self.temp_counter as i64),
+                    chat: chat.clone(),
+                    text: text.clone(),
+                    at,
+                    status: later::Status::Waiting,
+                    error: None,
+                };
+                self.on_event(AppEvent::ScheduleSet { chat, text, result: Ok(made) });
+            }
+        }
+    }
+
+    /// `S` in the chat list, or Ctrl+L on an empty message box: the list
+    /// of what is waiting to be sent.
+    fn show_scheduled(&mut self) {
+        self.schedule_list = Some(0);
+        self.refresh_scheduled();
+    }
+
+    fn on_schedule_list_key(&mut self, key: KeyEvent) {
+        let Some(index) = self.schedule_list else { return };
+        let last = self.scheduled.len().saturating_sub(1);
+        let index = index.min(last);
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q' | 'S') => self.schedule_list = None,
+            KeyCode::Char('l') if key.modifiers.contains(KeyModifiers::CONTROL) => self.schedule_list = None,
+            KeyCode::Down | KeyCode::Char('j') | KeyCode::Tab => self.schedule_list = Some((index + 1).min(last)),
+            KeyCode::Up | KeyCode::Char('k') => self.schedule_list = Some(index.saturating_sub(1)),
+            KeyCode::Char('x') | KeyCode::Delete | KeyCode::Backspace => {
+                let Some(id) = self.scheduled.get(index).map(|s| s.id) else { return };
+                match self.api.clone() {
+                    Some(api) => {
+                        let tx = self.tx.clone();
+                        tokio::spawn(async move {
+                            let result = api.unschedule(id).await.map_err(|e| e.to_string());
+                            let _ = tx.send(AppEvent::Unscheduled { id, result });
+                        });
+                    }
+                    None => self.on_event(AppEvent::Unscheduled { id, result: Ok(()) }),
+                }
+            }
+            KeyCode::Enter => {
+                let Some(guid) = self.scheduled.get(index).map(|s| s.chat.clone()) else { return };
+                self.schedule_list = None;
+                let found = self.chats.iter().chain(&self.index).find(|c| c.guid == guid).cloned();
+                if let Some(chat) = found {
+                    self.adopt_chat(chat);
+                    self.cursor = Some(guid);
+                    self.open_cursor();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// In the demo there is no server to do the sending, so a message
+    /// whose time has come goes into its conversation here.
+    fn send_demo_scheduled(&mut self) {
+        if self.api.is_some() {
+            return;
+        }
+        let now = chrono::Utc::now().timestamp_millis();
+        let due: Vec<Scheduled> = self.scheduled.iter().filter(|s| s.at <= now).cloned().collect();
+        if due.is_empty() {
+            return;
+        }
+        self.scheduled.retain(|s| s.at > now);
+        for item in due {
+            self.temp_counter += 1;
+            let message = Message {
+                guid: format!("later-{}-{}", std::process::id(), self.temp_counter),
+                text: Some(item.text),
+                is_from_me: true,
+                date_created: now,
+                is_delivered: true,
+                ..Message::default()
+            };
+            let convo = self.convos.entry(item.chat.clone()).or_default();
+            convo.absorb(message.clone());
+            convo.settle();
+            if let Some(chat) = self.chats.iter_mut().find(|c| c.guid == item.chat) {
+                chat.last_message = Some(message);
+            }
+        }
+        self.sort_chats();
+    }
+
+    // ----- writing a conversation out to a file ----------------------------
+
+    /// `E` in the chat list: write the whole conversation under the cursor
+    /// to a file in the downloads folder.
+    fn export_chat(&mut self) {
+        let Some(guid) = self.cursor_chat("export", "exported") else { return };
+        if !self.exporting.insert(guid.clone()) {
+            return;
+        }
+        let Some(api) = self.api.clone() else {
+            let messages = self.convos.get(&guid).map(Convo::everything).unwrap_or_default();
+            return self.on_event(AppEvent::Exported { chat: guid, result: Ok(messages) });
+        };
+        self.set_status(format!("Exporting {}…", self.title_for(&guid)));
+        let tx = self.tx.clone();
+        tokio::spawn(async move {
+            // The whole history, a page at a time, going back.
+            let mut all: Vec<Message> = Vec::new();
+            let mut before = None;
+            let result = loop {
+                match api.messages(&guid, before, None, crate::export::PAGE).await {
+                    Ok(page) => {
+                        let oldest = page.iter().map(|m| m.date_created).min();
+                        let full = page.len() >= crate::export::PAGE;
+                        all.extend(page);
+                        if !full || oldest.is_none() || oldest >= before && before.is_some() {
+                            break Ok(all);
+                        }
+                        before = oldest;
+                        let _ = tx.send(AppEvent::Status(format!("Exporting… {} messages so far", all.len())));
+                    }
+                    Err(e) => break Err(e.to_string()),
+                }
+            };
+            let _ = tx.send(AppEvent::Exported { chat: guid, result });
+        });
+    }
+
+    /// Write an export's messages to its file and say where it went.
+    fn finish_export(&mut self, chat: &str, result: Result<Vec<Message>, String>) {
+        self.exporting.remove(chat);
+        let mut messages = match result {
+            Ok(messages) => messages,
+            Err(e) => return self.set_status(format!("Couldn't export it: {e}")),
+        };
+        let mut seen = HashSet::new();
+        messages.retain(|m| seen.insert(m.guid.clone()));
+        let count = messages
+            .iter()
+            .filter(|m| m.reaction().is_none() && !m.pending && m.failed.is_none())
+            .count();
+        if count == 0 {
+            return self.set_status("Nothing in that conversation to export".into());
+        }
+        let title = self.title_for(chat);
+        let now = chrono::Local::now();
+        let text = crate::export::render(&title, &messages, &|address| self.name_for(address), Self::clock24(), now);
+        let dir = self.export_to.clone().unwrap_or_else(files::downloads_dir);
+        match crate::export::write(&dir, &crate::export::file_name(&title, now), &text) {
+            Ok(path) => self.set_status(format!(
+                "Exported {count} message{} to {}",
+                if count == 1 { "" } else { "s" },
+                files::display(&path)
+            )),
+            Err(e) => self.set_status(format!("Couldn't write the export: {e}")),
         }
     }
 
@@ -2660,6 +3143,55 @@ impl App {
                 }
             }
         }
+    }
+
+    fn is_slow(&self, guid: &str) -> bool {
+        let now = chrono::Utc::now().timestamp_millis();
+        self.slow_pictures.get(guid).is_some_and(|at| now - at < SLOW_FOR_MS)
+    }
+
+    /// Remember that the server took too long over a picture, so it is
+    /// left alone for a while.
+    fn note_slow(&mut self, guid: &str) {
+        let now = chrono::Utc::now().timestamp_millis();
+        self.slow_pictures.retain(|_, at| now - *at < SLOW_FOR_MS);
+        self.slow_pictures.insert(guid.to_string(), now);
+        self.save_slow();
+    }
+
+    fn save_slow(&self) {
+        let Some(conn) = &self.store else { return };
+        let mut kept: Vec<(&String, &i64)> = self.slow_pictures.iter().collect();
+        kept.sort_by_key(|(_, at)| std::cmp::Reverse(**at));
+        let lines: Vec<String> = kept
+            .into_iter()
+            .take(SLOW_KEPT)
+            .map(|(guid, at)| format!("{guid}\t{at}"))
+            .collect();
+        let _ = crate::store::set_state(conn, SLOW_PICTURES, &lines.join("\n"));
+    }
+
+    /// `Ctrl+R` with nothing waiting to be sent again: ask once more for
+    /// the open conversation's pictures the server was too slow with.
+    /// Returns how many.
+    fn retry_pictures(&mut self) -> usize {
+        let again: Vec<String> = self
+            .images
+            .iter()
+            .filter(|(guid, state)| {
+                matches!(state, ImageState::Failed) && self.slow_pictures.contains_key(*guid)
+            })
+            .map(|(guid, _)| guid.clone())
+            .collect();
+        for guid in &again {
+            self.images.remove(guid);
+            self.slow_pictures.remove(guid);
+        }
+        if !again.is_empty() {
+            self.save_slow();
+            self.request_images();
+        }
+        again.len()
     }
 
     fn set_image(&mut self, guid: String, result: Result<images::Loaded, String>) {
@@ -2801,7 +3333,11 @@ impl App {
             m.failed.is_some() && guid.as_ref().is_none_or(|g| &m.guid == g)
         });
         let Some(index) = found else {
-            return self.set_status("Nothing here failed to send".into());
+            return match self.retry_pictures() {
+                0 => self.set_status("Nothing here failed to send".into()),
+                1 => self.set_status("Trying that picture again".into()),
+                n => self.set_status(format!("Trying {n} pictures again")),
+            };
         };
         let failed = convo.messages.remove(index);
         // Put it back through the ordinary send path, without disturbing
@@ -3231,7 +3767,11 @@ impl App {
     }
 
     fn copy_selected(&mut self) {
-        let Some(text) = self.selected_text().map(Message::body) else {
+        let Some(text) = self
+            .selected_card()
+            .map(Card::text)
+            .or_else(|| self.selected_text().map(Message::body))
+        else {
             self.set_status("Select a message's text to copy it".into());
             return;
         };
@@ -3425,10 +3965,13 @@ impl App {
     /// with one such piece has it copied at once; with several, a list
     /// opens to choose from.
     fn copy_selected_piece(&mut self) {
-        let mut pieces = self
-            .selected_message()
-            .map(|(m, _)| crate::pieces::find(&m.body()))
-            .unwrap_or_default();
+        let mut pieces = match self.selected_card() {
+            Some(card) => card.pieces(),
+            None => self
+                .selected_message()
+                .map(|(m, _)| crate::pieces::find(&m.body()))
+                .unwrap_or_default(),
+        };
         match pieces.len() {
             0 => self.set_status("Nothing to pick out of this message (c copies its text)".into()),
             1 => self.copy_piece(pieces.remove(0)),
@@ -3659,12 +4202,21 @@ impl App {
                 }
                 Outgoing::File(path) => {
                     placeholder.local_file = Some(path.clone());
+                    let voice = self.voice_files.get(path).copied();
+                    placeholder.is_audio_message = voice.is_some();
+                    let guid = format!("{temp}-file");
+                    if let Some(length) = voice {
+                        // Its row can say how long it is, and play it.
+                        let clip = Clip { path: path.clone(), length: Some(length) };
+                        self.audio.insert(guid.clone(), AudioState::Ready(clip));
+                    }
                     placeholder.attachments = vec![Attachment {
-                        guid: format!("{temp}-file"),
-                        transfer_name: path
-                            .file_name()
-                            .and_then(|n| n.to_str())
-                            .map(str::to_string),
+                        guid,
+                        mime_type: voice.map(|_| "audio/mpeg".to_string()),
+                        transfer_name: match voice {
+                            Some(_) => Some("Audio Message.mp3".into()),
+                            None => path.file_name().and_then(|n| n.to_str()).map(str::to_string),
+                        },
                         total_bytes: std::fs::metadata(path).ok().map(|m| m.len()),
                         ..Attachment::default()
                     }]
@@ -3691,6 +4243,7 @@ impl App {
 
         if let Some(api) = self.api.clone() {
             let tx = self.tx.clone();
+            let voices: HashSet<PathBuf> = self.voice_files.keys().cloned().collect();
             // One at a time, so they arrive in the order shown.
             tokio::spawn(async move {
                 for (temp, item) in jobs {
@@ -3703,7 +4256,9 @@ impl App {
                                     reply.as_ref().map(|(guid, part)| (guid.as_str(), *part));
                                 api.send_text(&chat, &temp, text, reply_to).await
                             }
-                            Outgoing::File(path) => api.send_attachment(&chat, &temp, path).await,
+                            Outgoing::File(path) => {
+                                api.send_attachment(&chat, &temp, path, voices.contains(path)).await
+                            }
                         }
                         .map_err(|e| e.to_string());
                         // If the server was never reached, nothing was sent,
@@ -4215,6 +4770,12 @@ impl App {
                 self.convos.entry(chat).or_default().settle();
             }
             AppEvent::Image { guid, result } => {
+                if result.as_ref().is_err_and(|e| e.contains(crate::api::TOO_SLOW)) {
+                    self.note_slow(&guid);
+                    if self.images.contains_key(&guid) {
+                        self.set_status("A picture is taking too long · Ctrl+R tries again".into());
+                    }
+                }
                 // Ignore pictures for a conversation we have since left.
                 if self.images.contains_key(&guid) {
                     self.set_image(guid, result);
@@ -4243,6 +4804,54 @@ impl App {
                     }
                 }
             }
+            AppEvent::Card { guid, result } => {
+                let state = result.map_or(CardState::Failed, CardState::Ready);
+                self.cards.insert(guid, state);
+            }
+            AppEvent::Exported { chat, result } => self.finish_export(&chat, result),
+            AppEvent::Scheduled(result) => match result {
+                Ok(list) => {
+                    self.scheduled = list;
+                    self.sort_scheduled();
+                }
+                // Only worth saying to someone looking at the list.
+                Err(e) if self.schedule_list.is_some() => {
+                    self.set_status(format!("Couldn't ask the server what is scheduled: {e}"))
+                }
+                Err(_) => {}
+            },
+            AppEvent::ScheduleSet { chat, text, result } => match result {
+                Ok(made) => {
+                    let at = made.at;
+                    self.scheduled.retain(|s| s.id != made.id);
+                    self.scheduled.push(made);
+                    self.sort_scheduled();
+                    self.set_status(format!(
+                        "Will send {} · Ctrl+L on an empty box shows what is waiting",
+                        Self::when(at)
+                    ));
+                }
+                Err(e) => {
+                    // Not scheduled, so not lost: back where it was typed.
+                    if self.open.as_deref() == Some(chat.as_str()) && self.input.is_empty() {
+                        self.input.set(text);
+                    } else {
+                        let draft = self.drafts.entry(chat).or_default();
+                        *draft = match draft.trim().is_empty() {
+                            true => text,
+                            false => format!("{text}\n{draft}"),
+                        };
+                    }
+                    self.set_status(format!("Couldn't schedule it: {e}"));
+                }
+            },
+            AppEvent::Unscheduled { id, result } => match result {
+                Ok(()) => {
+                    self.scheduled.retain(|s| s.id != id);
+                    self.set_status("Taken back: it will not be sent".into());
+                }
+                Err(e) => self.set_status(format!("Couldn't take it back: {e}")),
+            },
             AppEvent::Status(text) => self.set_status(text),
             AppEvent::Resolved { address, chat } => match chat {
                 Some(mut chat) => {
@@ -4512,7 +5121,7 @@ impl App {
         if let Some(frame) = gif {
             return frame.clamp(Duration::from_millis(40), Duration::from_millis(250));
         }
-        if self.playing.is_some() {
+        if self.playing.is_some() || self.recording.is_some() {
             // Often enough for the counter on its row, and to notice the end.
             return Duration::from_millis(200);
         }
@@ -4620,6 +5229,16 @@ impl App {
     pub fn on_tick(&mut self) {
         self.frame = self.frame.wrapping_add(1);
         self.check_playing();
+        self.check_recording();
+        self.send_demo_scheduled();
+        // While something waits to go, keep in step with the server: it
+        // is the one that sends it.
+        if !self.headless
+            && !self.scheduled.is_empty()
+            && self.last_schedule_check.elapsed() > Duration::from_secs(60)
+        {
+            self.refresh_scheduled();
+        }
         if self.last_saved.elapsed() > Duration::from_secs(90) {
             self.remember();
         }
@@ -4697,8 +5316,12 @@ impl App {
             }
             return;
         }
+        if self.recording.is_some() {
+            return self.on_recording_key(key);
+        }
         // Help: F1 anywhere, `?` wherever it would not be typed as text.
         let typing = self.focus == Focus::Compose
+            || self.scheduling.is_some()
             || self.filtering
             || self.picking.is_some()
             || self.filing.is_some()
@@ -4767,6 +5390,12 @@ impl App {
         }
         if self.forwarding.is_some() {
             return self.on_forwarding_key(key);
+        }
+        if self.scheduling.is_some() {
+            return self.on_scheduling_key(key);
+        }
+        if self.schedule_list.is_some() {
+            return self.on_schedule_list_key(key);
         }
         if self.unsending.is_some() {
             match key.code {
@@ -4844,6 +5473,9 @@ impl App {
                 KeyCode::Char('p') => self.toggle_pin(),
                 KeyCode::Char('m') => self.toggle_mute(),
                 KeyCode::Char('u') => self.toggle_unread(),
+                // Capitals, as neither is something to do by accident.
+                KeyCode::Char('E') => self.export_chat(),
+                KeyCode::Char('S') => self.show_scheduled(),
                 KeyCode::Char('h') | KeyCode::Left | KeyCode::Backspace if self.in_folder.is_some() => {
                     self.leave_folder()
                 }
@@ -4936,6 +5568,7 @@ impl App {
                     KeyCode::Backspace if self.input.is_empty() => {
                         if let Some(removed) = self.pending_files.pop() {
                             self.gif_files.remove(&removed);
+                            self.voice_files.remove(&removed);
                             let name = removed.file_name().and_then(|n| n.to_str()).unwrap_or("file");
                             self.set_status(format!("Removed {name}"));
                         }
@@ -4952,6 +5585,8 @@ impl App {
                     KeyCode::Char('w') if ctrl => self.input.delete_word(),
                     KeyCode::Char('v') if ctrl => self.paste_clipboard(),
                     KeyCode::Char('r') if ctrl => self.retry_failed(None),
+                    KeyCode::Char('t') if ctrl => self.toggle_recording(),
+                    KeyCode::Char('l') if ctrl => self.start_scheduling(),
                     KeyCode::Char(c) if !ctrl => self.input.insert(c),
                     _ => {}
                 }
@@ -4982,6 +5617,11 @@ impl App {
                 }
                 KeyCode::Esc if self.playing.is_some() || self.play_when_ready.is_some() => {
                     self.stop_playing()
+                }
+                // A location opens as a map; `o` still opens the card itself.
+                KeyCode::Enter if self.selected_card().and_then(Card::link).is_some() => {
+                    let link = self.selected_card().and_then(Card::link).unwrap_or_default().to_string();
+                    self.open_map(&link);
                 }
                 KeyCode::Enter | KeyCode::Char('o') => self.open_selected(),
                 KeyCode::Char('s') => self.save_selected(),
@@ -5163,6 +5803,9 @@ impl App {
             || self.reacting.is_some()
             || self.filing.is_some()
             || self.forwarding.is_some()
+            || self.scheduling.is_some()
+            || self.schedule_list.is_some()
+            || self.recording.is_some()
         {
             return;
         }
@@ -5199,8 +5842,11 @@ impl App {
                     let is_text = guid.starts_with("text:");
                     self.selected = Some(guid.clone());
                     self.focus = Focus::Browse;
+                    let map = self.selected_card().and_then(Card::link).map(str::to_string);
                     if self.selected_audio() {
                         self.toggle_play(&guid);
+                    } else if let Some(link) = map {
+                        self.open_map(&link);
                     } else if !is_text {
                         self.act_on(&guid, Then::Open);
                     }
@@ -5209,6 +5855,43 @@ impl App {
                 }
             }
             _ => {}
+        }
+    }
+}
+
+/// Where the pictures the server was too slow with are kept, how long one
+/// is left alone, and how many are remembered.
+const SLOW_PICTURES: &str = "slow_pictures";
+const SLOW_FOR_MS: i64 = 24 * 60 * 60 * 1000;
+const SLOW_KEPT: usize = 500;
+
+/// Fetch the contacts, trying again until the server answers: Fizz may be
+/// started (the bar widget is, at login) before the server can be reached,
+/// and without them every name is a phone number. With `again`, they are
+/// then fetched afresh that often, to pick up new and renamed contacts.
+async fn keep_contacts(
+    api: Api,
+    tx: UnboundedSender<AppEvent>,
+    again: Option<Duration>,
+) {
+    let mut wait = Duration::from_secs(2);
+    loop {
+        match api.contacts().await {
+            Ok(contacts) => {
+                if tx.send(AppEvent::Contacts(contacts)).is_err() {
+                    return;
+                }
+                let Some(again) = again else { return };
+                wait = Duration::from_secs(2);
+                tokio::time::sleep(again).await;
+            }
+            Err(_) => {
+                if tx.is_closed() {
+                    return;
+                }
+                tokio::time::sleep(wait).await;
+                wait = (wait * 2).min(Duration::from_secs(60));
+            }
         }
     }
 }
@@ -5222,6 +5905,42 @@ mod tests {
         let mut app = App::new(None, tx, ratatui_image::picker::Picker::halfblocks());
         app.load_demo();
         app
+    }
+
+    #[test]
+    fn a_picture_the_server_hung_on_waits_for_ctrl_r() {
+        let mut app = demo();
+        // A conversation with a picture in it.
+        let (chat, picture) = app
+            .convos
+            .iter()
+            .find_map(|(chat, convo)| {
+                let picture = convo
+                    .messages
+                    .iter()
+                    .flat_map(|m| &m.attachments)
+                    .find(|a| a.is_image() && !a.is_gif() && !a.is_plugin_payload())?;
+                Some((chat.clone(), picture.guid.clone()))
+            })
+            .expect("the demo has a picture");
+        app.open_chat(&chat);
+        app.request_images();
+        assert!(matches!(app.images.get(&picture), Some(ImageState::Ready(_))));
+
+        // The server took too long over it: coming back does not ask again.
+        app.note_slow(&picture);
+        app.close_chat();
+        app.open_chat(&chat);
+        app.request_images();
+        assert!(matches!(app.images.get(&picture), Some(ImageState::Failed)));
+
+        // Ctrl+R, with nothing waiting to be sent again, does.
+        app.retry_failed(None);
+        assert!(matches!(app.images.get(&picture), Some(ImageState::Ready(_))));
+        assert!(!app.is_slow(&picture));
+        // And a day later it would have been tried without being asked.
+        app.slow_pictures.insert(picture.clone(), 0);
+        assert!(!app.is_slow(&picture));
     }
 
     fn press(app: &mut App, code: KeyCode) {
@@ -5862,6 +6581,202 @@ mod tests {
         latest(&mut app, full_page(3), crate::store::Stored::default());
         assert_eq!(shown(&app), ["a", "b"]);
         assert!(app.convos["chat"].detached);
+    }
+
+    /// Type text, a character at a time.
+    fn typed(app: &mut App, text: &str) {
+        for c in text.chars() {
+            hit(app, KeyCode::Char(c));
+        }
+    }
+
+    fn ctrl(app: &mut App, letter: char) {
+        app.on_terminal(Event::Key(KeyEvent::new(KeyCode::Char(letter), KeyModifiers::CONTROL)));
+    }
+
+    /// Open the demo conversation with this id, ready to type in.
+    fn open(app: &mut App, guid: &str) {
+        app.cursor = Some(guid.to_string());
+        app.open_cursor();
+    }
+
+    fn select_card(app: &mut App) -> Card {
+        let guid = app
+            .attachments()
+            .into_iter()
+            .find(|a| cards::is_card(a))
+            .map(|a| a.guid.clone())
+            .expect("this conversation has a card in it");
+        app.selected = Some(guid);
+        app.focus = Focus::Browse;
+        app.selected_card().cloned().expect("it was read as the conversation opened")
+    }
+
+    #[test]
+    fn a_shared_location_says_where_and_enter_opens_the_map() {
+        let mut app = demo();
+        open(&mut app, "demo;+;weekend");
+        let card = select_card(&mut app);
+        assert_eq!(card.label(), "◎ Location  Lakeside picnic area");
+        hit(&mut app, KeyCode::Enter);
+        assert!(app.status().is_some_and(|s| s.contains("maps.apple.com")), "{:?}", app.status());
+        // Capital C offers the link and where it is.
+        hit(&mut app, KeyCode::Char('C'));
+        let kinds: Vec<_> = app.copying.as_ref().unwrap().0.iter().map(|p| p.kind).collect();
+        assert_eq!(kinds, [crate::pieces::Kind::Link, crate::pieces::Kind::Number]);
+    }
+
+    #[test]
+    fn a_contact_card_says_who_and_offers_the_number_and_address() {
+        let mut app = demo();
+        open(&mut app, "demo;-;sam");
+        let card = select_card(&mut app);
+        assert_eq!(card.label(), "☺ Noor Haddad  +1 (555) 010-0006");
+        assert!(card.link().is_none(), "Enter opens the card, not a map");
+        hit(&mut app, KeyCode::Char('C'));
+        let pieces = &app.copying.as_ref().unwrap().0;
+        assert_eq!(pieces[0].text, "+1 (555) 010-0006");
+        assert_eq!(pieces[1].text, "noor@example.com");
+    }
+
+    fn schedule(app: &mut App, text: &str, when: &str) {
+        app.focus = Focus::Compose;
+        typed(app, text);
+        ctrl(app, 'l');
+        assert!(app.scheduling.is_some(), "{:?}", app.status());
+        typed(app, when);
+        hit(app, KeyCode::Enter);
+    }
+
+    #[test]
+    fn a_message_sent_later_waits_and_can_be_taken_back() {
+        let mut app = demo();
+        let chat = app.open.clone().unwrap();
+        let before = app.convos[&chat].messages.len();
+        schedule(&mut app, "happy birthday", "in 2 hours");
+        assert!(app.scheduling.is_none() && app.input.is_empty());
+        assert_eq!(app.convos[&chat].messages.len(), before, "nothing has been sent");
+        assert_eq!(app.waiting_here().len(), 1);
+        assert_eq!(app.scheduled[0].text, "happy birthday");
+        // On an empty box the same key lists what is waiting; x takes it back.
+        ctrl(&mut app, 'l');
+        assert_eq!(app.schedule_list, Some(0));
+        hit(&mut app, KeyCode::Char('x'));
+        assert!(app.scheduled.is_empty());
+        hit(&mut app, KeyCode::Esc);
+        assert!(app.schedule_list.is_none());
+        app.on_tick();
+        assert_eq!(app.convos[&chat].messages.len(), before, "taken back, so never sent");
+    }
+
+    #[test]
+    fn a_scheduled_message_goes_when_its_time_comes() {
+        let mut app = demo();
+        let chat = app.open.clone().unwrap();
+        schedule(&mut app, "on my way", "in 5m");
+        app.on_tick();
+        assert_eq!(app.scheduled.len(), 1, "not yet");
+        app.scheduled[0].at = chrono::Utc::now().timestamp_millis() - 1;
+        app.on_tick();
+        assert!(app.scheduled.is_empty());
+        let last = app.convos[&chat].messages.last().unwrap();
+        assert!(last.is_from_me && last.body() == "on my way");
+    }
+
+    #[test]
+    fn a_time_that_cannot_be_read_schedules_nothing_and_loses_nothing() {
+        let mut app = demo();
+        schedule(&mut app, "see you", "whenever");
+        assert!(app.scheduling.is_some() && app.scheduled.is_empty());
+        hit(&mut app, KeyCode::Esc);
+        assert_eq!(app.input.text(), "see you");
+        // Files cannot wait on the server, so they are not asked to.
+        app.pending_files.push(PathBuf::from("/tmp/photo.jpg"));
+        ctrl(&mut app, 'l');
+        assert!(app.scheduling.is_none());
+        assert_eq!(app.pending_files.len(), 1);
+    }
+
+    #[test]
+    fn a_refused_schedule_puts_the_text_back() {
+        let mut app = demo();
+        let chat = app.open.clone().unwrap();
+        app.on_event(AppEvent::ScheduleSet {
+            chat: chat.clone(),
+            text: "later, then".into(),
+            result: Err("the server said no".into()),
+        });
+        assert_eq!(app.input.text(), "later, then");
+        assert!(app.scheduled.is_empty());
+    }
+
+    #[test]
+    fn a_recording_is_attached_as_a_voice_message_and_sent_on_enter() {
+        let mut app = demo();
+        let chat = app.open.clone().unwrap();
+        app.focus = Focus::Compose;
+        ctrl(&mut app, 't');
+        assert!(app.recording.is_some());
+        // Typing does not reach the box while it records.
+        typed(&mut app, "abc");
+        assert!(app.input.is_empty());
+        std::thread::sleep(Duration::from_millis(760));
+        hit(&mut app, KeyCode::Enter);
+        assert!(app.recording.is_none());
+        assert_eq!(app.pending_files.len(), 1, "{:?}", app.status());
+        let file = app.pending_files[0].clone();
+        assert!(app.voice_files.contains_key(&file) && file.is_file());
+        hit(&mut app, KeyCode::Enter);
+        let sent = app.convos[&chat].messages.last().unwrap();
+        assert!(sent.is_audio_message && sent.is_voice(&sent.attachments[0]));
+        assert!(app.pending_files.is_empty());
+    }
+
+    #[test]
+    fn esc_throws_a_recording_away_and_so_does_leaving() {
+        let mut app = demo();
+        app.focus = Focus::Compose;
+        ctrl(&mut app, 't');
+        hit(&mut app, KeyCode::Esc);
+        assert!(app.recording.is_none() && app.pending_files.is_empty());
+        assert!(app.focus == Focus::Compose, "Esc ended the recording, not the writing");
+        ctrl(&mut app, 't');
+        assert!(app.recording.is_some());
+        app.open_chat("demo;-;sam");
+        assert!(app.recording.is_none());
+    }
+
+    #[test]
+    fn exporting_writes_the_conversation_to_a_file() {
+        let mut app = demo();
+        let dir = tempfile::tempdir().unwrap();
+        app.export_to = Some(dir.path().to_path_buf());
+        app.focus = Focus::List;
+        app.cursor = Some("demo;-;maya".into());
+        hit(&mut app, KeyCode::Char('E'));
+        assert!(app.status().is_some_and(|s| s.starts_with("Exported 11 messages to ")), "{:?}", app.status());
+        let file = std::fs::read_dir(dir.path()).unwrap().flatten().next().unwrap().path();
+        let name = file.file_name().unwrap().to_string_lossy().into_owned();
+        assert!(name.starts_with("Maya Okafor ") && name.ends_with(".md"), "{name}");
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert!(text.starts_with("# Maya Okafor\n"));
+        assert!(text.contains("**Maya Okafor** · ") && text.contains("**You** · "));
+        assert!(text.contains("Bring water though") && text.contains("[Voice message]"));
+        assert!(text.contains("_♥ You_"), "tapbacks sit under their message");
+        // Again the same day: beside the first, not over it.
+        hit(&mut app, KeyCode::Char('E'));
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn a_folder_row_is_not_something_to_export() {
+        let mut app = demo();
+        let dir = tempfile::tempdir().unwrap();
+        app.export_to = Some(dir.path().to_path_buf());
+        app.focus = Focus::List;
+        app.cursor = Some(format!("{FOLDER}Reports"));
+        hit(&mut app, KeyCode::Char('E'));
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
     }
 
     #[test]

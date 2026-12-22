@@ -35,6 +35,7 @@ pub type Shared = Arc<Mutex<Metrics>>;
 pub fn kind(path: &str) -> &'static str {
     match path {
         p if p.starts_with("/message/query") => "messages",
+        p if p.starts_with("/message/schedule") => "send later",
         p if p.starts_with("/message/text") => "send",
         p if p.starts_with("/message/attachment") => "send file",
         p if p.starts_with("/message/react") => "tapback",

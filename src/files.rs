@@ -169,7 +169,7 @@ pub fn open(path: impl AsRef<std::ffi::OsStr>) -> Result<()> {
     Ok(())
 }
 
-fn downloads_dir() -> PathBuf {
+pub fn downloads_dir() -> PathBuf {
     let chosen = crate::config::settings().media.downloads.trim();
     if chosen.is_empty() || chosen == "~/Downloads" {
         // The default follows the desktop's own Downloads folder.
@@ -181,7 +181,7 @@ fn downloads_dir() -> PathBuf {
 }
 
 /// `name.ext`, or `name (2).ext` and so on if that is taken.
-fn unused_path(dir: &Path, name: &str) -> PathBuf {
+pub fn unused_path(dir: &Path, name: &str) -> PathBuf {
     let first = dir.join(name);
     if !first.exists() {
         return first;
@@ -198,7 +198,7 @@ fn unused_path(dir: &Path, name: &str) -> PathBuf {
         .expect("an unused name exists")
 }
 
-fn display(path: &Path) -> String {
+pub fn display(path: &Path) -> String {
     match dirs::home_dir().and_then(|home| path.strip_prefix(home).ok().map(Path::to_path_buf)) {
         Some(rest) => format!("~/{}", rest.display()),
         None => path.display().to_string(),

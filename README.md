@@ -22,6 +22,8 @@ conversations.
 - Conversations, contact names, tapbacks, group chats, replies, link titles
 - Photos shown inline as real pixels, GIFs that play, and a still frame
   for videos
+- [Find a GIF](#finding-a-gif) with `Ctrl+G`, preview it and attach it
+  without leaving your draft
 - Voice messages that play in place, without another window
 - Start new conversations, send text, files and pictures, insert emoji
 - Open or save any attachment, copy message text, open links
@@ -93,8 +95,12 @@ This puts `fizz` in `~/.cargo/bin`. The first build takes a few minutes.
 fizz --demo
 ```
 
-Made-up conversations, nothing leaves your machine. Press `?` for the keys
-and `q` to quit.
+The demo uses made-up conversations and works offline. To try the GIF
+picker without an API key, press `Enter` to open a chat, then `Ctrl+G`.
+Type `sun`, use the arrows to choose a scene and press `Enter` to attach
+it. With the message box empty, `Backspace` removes the attachment.
+
+Press `Esc` to return to the chat list, `?` for help and `q` to quit.
 
 ### 4. Connect it to your server
 
@@ -116,11 +122,11 @@ Saved to ~/.config/fizz/env, readable only by you.
 If the connection fails, Fizz explains what went wrong and lets you
 retry or save the details anyway.
 
-Once your server details are saved, Fizz offers [GIF search](#finding-a-gif).
-Paste your own [KLIPY app key](https://partner.klipy.com/) or press
-`Enter` to skip. The key appears as dots. On later runs, `Enter` keeps
-your existing key. If you set `KLIPY_API_KEY` in the environment, Fizz
-uses it and skips the prompt.
+**Optional GIF search.** First-run setup and `fizz setup` both offer
+[GIF search](#finding-a-gif) after saving your server details. Paste your
+own [KLIPY app key](https://partner.klipy.com/) or press `Enter` to skip.
+The key appears as dots. On later runs, `Enter` keeps your existing key.
+If you set `KLIPY_API_KEY` in the environment, Fizz skips this prompt.
 
 After a successful connection, `fizz setup` runs a fuller test. Look for
 these lines in the output.
@@ -131,10 +137,10 @@ Contacts 240
 Live     ok
 ```
 
-The contacts number is however many are in the Mac's address book. Run
-`fizz setup` again any time to change either value; Enter keeps the one
-already saved. (To write the file by hand
-instead, see [`env.example`](env.example).)
+The contacts number is how many are in the Mac's address book. Run
+`fizz setup` again to change your server address, password or GIF key.
+Press `Enter` at each prompt you want to leave unchanged. To enter the
+server details by hand, see [`env.example`](env.example).
 
 ### 5. Open it
 
@@ -153,8 +159,8 @@ Fizz works best in kitty or Ghostty; see
 
 - `fizz config` opens the settings: notifications, colours, clock, picture
   sizes and more. See [Settings](#settings).
-- Install `ffmpeg` for video stills and playing voice messages (`mpv`
-  plays them too), `wl-clipboard` to paste pictures with
+- Install `ffmpeg` for video stills and for playing and recording voice
+  messages (`mpv` plays them too), `wl-clipboard` to paste pictures with
   Ctrl+V, and `notify-send` (libnotify) for notifications. Fizz works
   without them and uses each one if it is there.
 - On Omarchy, put Fizz in the bar with `fizz widget install`, and bind a
@@ -320,7 +326,8 @@ its default written out, each with a comment. It covers:
 - **Media:** inline pictures on or off, how large they are drawn, playing
   GIFs, video stills and their size limit, where files are saved, and how
   much the picture and file caches may hold
-- **GIFs** lets you set your own [KLIPY key for GIF search](#finding-a-gif).
+- Under **GIFs**, add your own [KLIPY app key](#finding-a-gif) to enable
+  GIF search.
 - **Messages:** default country code for new chats, send method, the emoji
   popup, how often to poll, whether to mark chats read on the server and
   whether to show others when you are typing
@@ -352,6 +359,8 @@ The essentials:
 |              | `Enter`                     | Open and start typing        |
 |              | `n`                         | New conversation             |
 |              | `G`                         | New group conversation (capital G) |
+|              | `E`                         | [Export the conversation](#exporting-a-conversation) to a file in Downloads (capital E) |
+|              | `S`                         | Show what is [waiting to be sent later](#sending-later) (capital S) |
 |              | `D`                         | Delete the conversation everywhere (capital D; asks first) |
 |              | `/`                         | Search conversations, contacts and message text |
 |              | `f`                         | Put the conversation in a folder, or take it out |
@@ -363,15 +372,19 @@ The essentials:
 |              | `Shift+Enter` or `Ctrl+J`   | New line                     |
 |              | `←` `→` `↑` `↓`             | Move through what you are typing (`Ctrl+←` `→` by word); with the box empty, `↑` `↓` scroll the conversation |
 |              | `Ctrl+G`                    | [Find and attach a GIF](#finding-a-gif) |
+|              | `Backspace`                 | Remove the last attachment when the message box is empty |
+|              | `Ctrl+T`                    | [Record a voice message](#voice-messages): `Enter` stops and attaches it, `Esc` discards |
+|              | `Ctrl+L`                    | [Send later](#sending-later): type when. On an empty box, show what is waiting |
 |              | `:name`                     | Emoji: `:thu`, then `↑` `↓` and `Tab`; or finish it as `:fire:` |
 |              | drop a file on the window   | Attach it                    |
 |              | `Ctrl+V`                    | Attach a picture from the clipboard |
-|              | `Ctrl+R`                    | Try again with a message that failed to send |
+|              | `Ctrl+R`                    | Try again with a message that failed to send, or with pictures the server was too slow with |
 |              | `Tab`                       | Select messages, pictures and files |
 |              | `Esc`                       | Back to the chat list        |
 | Selecting    | `↑` `↓`                     | Move between messages, pictures, files |
 |              | `Enter`                     | Open the picture, video, file, or the link in a message |
 |              | `Enter`                     | On a voice message: play it in place. `Enter` or `Esc` stops it; `o` opens it in another app |
+|              | `Enter`                     | On a [shared location](#locations-and-contact-cards): open the map |
 |              | `s`                         | Save to `~/Downloads`        |
 |              | `c`                         | Copy the message's text (`y` works too) |
 |              | `C`                         | Copy one piece of it: a code, link, email address, phone number or reference (capital C) |
@@ -409,6 +422,41 @@ and three kinds of result:
 
 Up and Down move, Tab jumps to the next section, Enter opens, Esc closes.
 Pressing `/` again brings back your last search; `Ctrl+U` clears it.
+
+## Sending later
+
+Type a message and press `Ctrl+L` instead of `Enter`. Fizz asks when, and
+shows what it takes your answer to mean as you type:
+
+| You type | It goes |
+| --- | --- |
+| `9am`, `5:30pm`, `21:15`, `noon` | The next time the clock says that |
+| `tomorrow`, `tomorrow 8:30`, `tonight` | That day (at 9 in the morning if you give no time) |
+| `fri`, `monday 2pm` | The next such day |
+| `dec 25`, `12/25 8am`, `2027-01-02 10:00` | That date |
+| `in 20m`, `in 2 hours`, `3d` | That long from now |
+
+`Enter` schedules it and `Esc` goes back to the message. The message box
+then says when the next one goes. `Ctrl+L` on an empty box, or capital `S`
+in the chat list, lists everything waiting, soonest first: `x` takes one
+back, and `Enter` opens its conversation.
+
+- The message is left with the BlueBubbles Server, which sends it. Fizz
+  need not be running when the time comes, but the Mac must be on; one
+  whose time passes while the server is down is listed as not sent.
+- Text only: no files, and not as a reply.
+- Messages scheduled from another BlueBubbles app show in the same list.
+
+## Exporting a conversation
+
+Capital `E` on a conversation in the chat list writes all of it to a
+Markdown file in your Downloads folder (or wherever `downloads` in the
+settings points), named after the conversation and the date. It reads as
+plain text anywhere: a heading for each day, then who said what and when,
+with tapbacks under their message, replies quoting what they answer, and
+pictures and files by name (the files themselves are not copied). The
+whole history is fetched from the server, so a long conversation takes a
+moment; the status line counts along. Only you can read the file.
 
 ## Folders
 
@@ -523,8 +571,32 @@ same way, under their own names.
 - Voice messages are fetched as the conversation opens, so they start at
   once. They are kept with the other downloaded files, within the same
   limit (`fizz storage`).
-- Fizz plays voice messages; it does not record or send them, and it does
-  not show the transcript an iPhone does.
+- Fizz does not show the transcript an iPhone does.
+
+To record one, press `Ctrl+T` while writing and talk. The message box
+counts along (`● Recording  0:04`). `Enter` stops and attaches it, `Esc`
+throws it away, and nothing is sent until you press `Enter` again;
+`Backspace` on an empty box removes it instead.
+
+- Recording needs `ffmpeg`, and uses the system's default microphone.
+- With the server's Private API helper connected it arrives as a voice
+  message, the kind that plays in the conversation on an iPhone. Without
+  the helper it is sent as an ordinary sound file, which plays just the
+  same.
+- A recording stops by itself after ten minutes, and is thrown away if
+  you leave the conversation while it is running.
+
+### Locations and contact cards
+
+A location someone shares shows as `◎ Location` with the place's name, or
+its coordinates for a dropped pin. Select it and press Enter, or click it,
+to open the map in your browser. A contact card shows as `☺` with the
+person's name and first number; Enter opens it in your desktop's contacts
+app. On either, `c` copies what it says, and capital `C` copies one part
+of it: the map link, a phone number, an email address.
+
+Fizz reads these as a conversation opens. It does not send your own
+location, which a terminal has no way to know.
 
 ### Which terminals show pictures
 
@@ -546,39 +618,54 @@ install a terminal for you.
 
 ## Finding a GIF
 
-Press `Ctrl+G` in the message box to browse trending GIFs or type a search.
-Use the arrows to choose, `PageDown` and `PageUp` for more results, and
-`Ctrl+U` to clear the search. `Esc` cancels. `Enter` attaches the GIF and
-returns to your draft. Press `Enter` again when you're ready to send.
-Previews animate in kitty and Ghostty when `animate_gifs` is on.
+Press `Ctrl+G` while writing to browse trending GIFs or type a search
+like `happy dance`. Your draft stays in place. Previews animate in kitty
+and Ghostty when `animate_gifs` is on. Other terminals show a still.
 
-Try it offline with `fizz --demo`. Open a chat, press `Ctrl+G` and type
-`sun` to filter the generated examples.
+| In the picker | What it does |
+| --- | --- |
+| Arrow keys | Move between previews |
+| `PageDown` / `PageUp` | Browse the next or previous page of results |
+| `Ctrl+U` | Clear the search and return to trending GIFs |
+| `Esc` or `Ctrl+G` | Return to your draft without attaching anything |
+| `Enter` | Download the selected GIF and attach it to your draft |
 
-For live GIF search, get your own app key from the
-[KLIPY Partner Panel](https://partner.klipy.com/). Enter it during
-first-run setup or run `fizz setup` again. You can also run `fizz config` to open
-`~/.config/fizz/config.toml`. Fill in the key under `[gifs]`, or add this
-section if it's missing.
+**Press `Enter` again in the message box to send.** Fizz sends the GIF
+as a file, followed by any text you wrote. If you're starting a new
+conversation, send a text first. The GIF stays attached for the next
+message.
+
+### Setting up GIF search
+
+Get your own app key from the [KLIPY Partner Panel](https://partner.klipy.com/)
+and enter it when you run `fizz setup`. Without a key, `Ctrl+G` shows setup
+instructions. You can still [try the picker offline](#3-look-around-without-a-server-optional)
+or [attach a GIF from your computer](#sending-files).
+
+To add the key by hand, run `fizz config` to open
+`~/.config/fizz/config.toml`. Fill in the key under `[gifs]`, or add
+the section if it's missing.
 
 ```toml
 [gifs]
 klipy_api_key = "your-app-key"
 ```
 
-Save and restart Fizz. Keep the key private. If you share your settings
-across machines, you can set `KLIPY_API_KEY` in the environment instead.
-Fizz checks the environment first, then the setting, then the separate
-`~/.config/fizz/klipy-key` file. Without a key, `Ctrl+G` shows setup
-instructions and the rest of Fizz works as usual.
+Save and restart Fizz. Keep the key private. Fizz checks `KLIPY_API_KEY`
+in the environment first, then `klipy_api_key` in the settings, then the
+separate `~/.config/fizz/klipy-key` file.
 
-With a key configured, opening the picker contacts KLIPY for trending
-GIFs. As you type, Fizz sends the search terms to KLIPY after a short
-pause. It never includes
-your draft, contacts or conversation history in those requests. Previews
-stay in memory. The selected GIF is a temporary file so you can retry a
-failed send. Fizz removes it after a successful send, when you remove the
-attachment or when Fizz exits normally.
+### What KLIPY receives
+
+With a key configured, Fizz asks KLIPY for trending GIFs when you open
+the picker. After a short pause in typing, it sends the words in the
+picker's search box. Your message draft, contacts and conversation
+history stay out of those requests.
+
+Previews stay in memory. Fizz keeps the selected GIF in a temporary file
+so you can [retry a failed send](#when-a-message-fails-to-send). It removes
+the file after a successful send, when you remove the attachment or
+when Fizz exits normally.
 
 ## Sending files
 
@@ -879,7 +966,7 @@ comes back from the server the next time it is needed.
 | What | Where |
 | --- | --- |
 | Server address and password | `~/.config/fizz/env` |
-| Settings | `~/.config/fizz/config.toml` |
+| Settings, including the optional KLIPY key saved by setup | `~/.config/fizz/config.toml` |
 | Database: read markers, folders, the conversations kept for opening at once, and the text of all history if you turned on word search | `~/.local/share/fizz/fizz.db` |
 | The chat list and last few conversations, for instant startup | `~/.local/state/fizz/snapshot.json` |
 | Picture thumbnails, GIFs, opened files | `~/.cache/fizz/` |

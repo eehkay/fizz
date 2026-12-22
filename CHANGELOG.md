@@ -5,10 +5,36 @@ Newest first. Press `w` in the app to read this there, or run
 
 ## Unreleased
 
+- **Record a voice message.** Press `Ctrl+T` while writing and talk;
+  `Enter` stops and attaches it, `Esc` throws it away, and `Enter` again
+  sends it. Recording needs `ffmpeg`. It arrives as a voice message when
+  the server's Private API helper is connected, and as a sound file
+  otherwise.
+- **Send later.** Type a message and press `Ctrl+L` instead of `Enter`,
+  then say when: `9am`, `tomorrow 8:30`, `fri 2pm`, `dec 25`, `in 2 hours`.
+  The Mac sends it, so Fizz need not be open. `Ctrl+L` on an empty box, or
+  capital `S` in the chat list, shows what is waiting; `x` takes one back.
+  Text only.
+- **Locations and contact cards.** A shared location shows as
+  `◎ Location` with its name or coordinates, and `Enter` on it opens the
+  map. A contact card shows the person's name and number. On either, `c`
+  copies what it says and capital `C` copies one part: the link, a phone
+  number, an email address.
+- **Export a conversation.** Capital `E` in the chat list writes the whole
+  conversation to a Markdown file in Downloads, a heading for each day,
+  with tapbacks, replies, and pictures and files by name.
 - **GIF picker.** Press `Ctrl+G` while writing to search KLIPY, move with
   the arrows and press `Enter` to attach a GIF. First-run setup and
   `fizz setup` now ask for your own KLIPY app key. Press `Enter` to skip
   or keep the saved key. Try the picker without a key in `fizz --demo`.
+- **Stuck pictures no longer hold up the rest.** A picture the server never
+  starts sending is given up on after 20 seconds, not 90, and left alone for
+  a day rather than tried again each time you open the conversation. It
+  shows as `No preview`; `Ctrl+R` tries again.
+- **Names in the bar widget after login.** The widget starts before the
+  server can always be reached, and used to show phone numbers from then on.
+  It now keeps asking for your contacts until it has them, and again every
+  hour for new ones. The full app does the same when it starts offline.
 
 ## 0.9.1 — 2026-12-05
 

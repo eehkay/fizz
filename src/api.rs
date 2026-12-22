@@ -6,6 +6,7 @@ use serde_json::{Value, json};
 use std::time::Duration;
 
 use crate::config::Config;
+use crate::later::Scheduled;
 use crate::model::{Chat, Contact, Message, ServerInfo};
 
 #[derive(Clone)]
@@ -500,29 +501,60 @@ impl Api {
         self.timed(&path, started, result)
     }
 
-    /// Send a file from disk into a chat.
+    /// Send a file from disk into a chat. `voice` sends a recording as a
+    /// voice message, which only the Private API helper can do: with the
+    /// helper away it goes as the sound file it is.
     pub async fn send_attachment(
         &self,
         chat: &str,
         temp_guid: &str,
         path: &std::path::Path,
+        voice: bool,
+    ) -> Result<Message> {
+        let helper = self.helper.load(std::sync::atomic::Ordering::Relaxed);
+        let setting = &crate::config::settings().messages.send_method;
+        let as_voice = voice && (setting == "private-api" || (setting == "auto" && helper));
+        match self.upload(chat, temp_guid, path, as_voice).await {
+            // As with text: refused outright for want of the helper, so
+            // nothing went and the ordinary route can take it.
+            Err(e) if as_voice && self.chose_for_itself() && helper_refused(&e.to_string()) => {
+                self.set_helper(false);
+                self.upload(chat, temp_guid, path, false).await
+            }
+            other => other,
+        }
+    }
+
+    async fn upload(
+        &self,
+        chat: &str,
+        temp_guid: &str,
+        path: &std::path::Path,
+        voice: bool,
     ) -> Result<Message> {
         use reqwest::multipart::{Form, Part};
-        let name = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("attachment")
-            .to_string();
+        let name = match voice {
+            // What Messages calls its own; the server converts it.
+            true => "Audio Message.mp3".to_string(),
+            false => path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("attachment")
+                .to_string(),
+        };
         let part = Part::file(path)
             .await
             .map_err(|e| anyhow!("couldn't read {name}: {e}"))?
             .file_name(name.clone());
-        let form = Form::new()
+        let mut form = Form::new()
             .text("chatGuid", chat.to_string())
             .text("tempGuid", temp_guid.to_string())
             .text("name", name)
-            .text("method", self.method(true))
-            .part("attachment", part);
+            .text("method", if voice { "private-api" } else { self.method(true) });
+        if voice {
+            form = form.text("isAudioMessage", "true");
+        }
+        let form = form.part("attachment", part);
         let response = self
             .http
             .post(format!("{}/message/attachment", self.base))
@@ -534,6 +566,50 @@ impl Api {
             .await
             .map_err(friendly)?;
         Self::unwrap(response).await
+    }
+
+    /// Every message the server is holding to send later, with those it
+    /// has sent or failed to.
+    pub async fn scheduled(&self) -> Result<Vec<Scheduled>> {
+        self.get("/message/schedule", &[]).await
+    }
+
+    /// Leave text with the server to send at `at` (milliseconds). It goes
+    /// by AppleScript unless the settings say otherwise: the helper may
+    /// not be there when the time comes.
+    pub async fn schedule(&self, chat: &str, text: &str, at: i64) -> Result<Scheduled> {
+        let method = match crate::config::settings().messages.send_method.as_str() {
+            "private-api" => "private-api",
+            _ => "apple-script",
+        };
+        self.post(
+            "/message/schedule",
+            json!({
+                "type": "send-message",
+                "payload": { "chatGuid": chat, "message": text, "method": method },
+                "scheduledFor": at,
+                "schedule": { "type": "once" },
+            }),
+        )
+        .await
+    }
+
+    /// Take back a message that was to be sent later.
+    pub async fn unschedule(&self, id: i64) -> Result<()> {
+        let path = format!("/message/schedule/{id}");
+        let started = std::time::Instant::now();
+        let result = async {
+            let response = self
+                .http
+                .delete(format!("{}{path}", self.base))
+                .query(&self.auth())
+                .send()
+                .await
+                .map_err(friendly)?;
+            Self::unwrap::<Value>(response).await.map(|_| ())
+        }
+        .await;
+        self.timed(&path, started, result)
     }
 
     /// Stream an attachment to a file, calling `progress(done, total)` as it
@@ -569,14 +645,23 @@ impl Api {
         Ok(())
     }
 
-    /// The attachment's bytes. The server converts HEIC to JPEG on the way.
+    /// The attachment's bytes, for a preview. The server converts HEIC to
+    /// JPEG on the way.
+    ///
+    /// The server sometimes never starts answering for a particular file,
+    /// and previews are fetched a few at a time, so one of those would hold
+    /// the rest up for the whole of the usual limit. It gets
+    /// [`PREVIEW_WAIT`] to begin; a large file on a slow connection still
+    /// has the usual limit to arrive.
     pub async fn attachment(&self, guid: &str) -> Result<Vec<u8>> {
-        let response = self
+        let request = self
             .http
             .get(format!("{}/attachment/{}/download", self.base, encode(guid)))
             .query(&self.auth())
-            .send()
+            .send();
+        let response = tokio::time::timeout(PREVIEW_WAIT, request)
             .await
+            .map_err(|_| anyhow!(TOO_SLOW))?
             .map_err(friendly)?;
         if !response.status().is_success() {
             return Err(download_error(response).await);
@@ -625,7 +710,7 @@ fn friendly(err: reqwest::Error) -> anyhow::Error {
     if err.is_connect() {
         anyhow!(UNREACHABLE)
     } else if err.is_timeout() {
-        anyhow!("the server took too long to answer")
+        anyhow!(TOO_SLOW)
     } else {
         // reqwest's own wording ("error sending request") says little; the
         // cause underneath is what tells you what happened.
@@ -645,6 +730,9 @@ fn friendly(err: reqwest::Error) -> anyhow::Error {
 /// The wording [`friendly`] uses when nothing reached the server at all,
 /// which is the one failure that is always safe to retry.
 pub const UNREACHABLE: &str = "can't reach the server";
+pub const TOO_SLOW: &str = "the server took too long to answer";
+/// How long the server has to start sending a preview's file.
+const PREVIEW_WAIT: Duration = Duration::from_secs(20);
 
 #[cfg(test)]
 mod tests {

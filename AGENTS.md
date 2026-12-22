@@ -43,7 +43,8 @@ running on a Mac that the user controls; it has no service of its own.
    Fizz works best in kitty or Ghostty; in other terminals pictures show as
    coloured blocks. Mention that, but do not install a terminal unasked.
 5. Optional extras, used only if present: `ffmpeg` (video stills, and
-   playing voice messages and showing their length; `mpv` plays them too),
+   playing and recording voice messages and showing their length; `mpv`
+   plays them too),
    `wl-clipboard` (pasting pictures), `notify-send` from libnotify
    (notifications). Offer them; do not install without asking.
 6. Optional launcher entry: copy `contrib/fizz.desktop` to
@@ -78,6 +79,18 @@ update banner. Do this only when the owner asks for a release.
 - **Never send a message to test something.** Sending reaches real people
   from the user's own number. The same goes for starting a conversation or
   sending a file. Only do it when the user asks for that specific send.
+- **Scheduling is sending.** `Ctrl+L` leaves a message with the server to
+  go out later, from the user's own number. Never schedule one to test
+  something, on the real server or with `curl`; the demo keeps its own
+  list and sends nothing.
+- **Do not record.** `Ctrl+T` records from the user's microphone. In the
+  demo's `--snapshot` and in the tests it only keeps time
+  (`--keys "Enter Ctrl+T"`); do not run it in `fizz --demo` or against
+  the real server.
+- **An export is the user's messages.** Capital `E` writes a whole
+  conversation to a file in Downloads. Only do it in the demo (which
+  writes a made-up one: remove it afterwards), and do not read an export
+  the user made.
 - **Do not play the user's voice messages.** In the demo, the voice
   message is a few made-up notes, and `--snapshot` shows one playing
   without making a sound (`--keys "Enter Tab k k k k Enter"`).
@@ -87,7 +100,8 @@ update banner. Do this only when the owner asks for a release.
   since you cannot drive a full-screen terminal app directly). Add
   `--search <words>` for the search layer, or `--keys "j j f S Enter"`
   to press keys first: each is one character or a key's name (Enter,
-  Esc, Tab, Up, Down, Left, Right, Backspace, Space). The demo starts in
+  Esc, Tab, Up, Down, Left, Right, Backspace, Space, or `Ctrl+` and a
+  letter). The demo starts in
   the chat list, and nothing typed into it goes anywhere. Do not
   capture or print the user's real conversations.
 - **`fizz bridge` prints the user's messages.** It is what the bar widget
@@ -136,8 +150,13 @@ update banner. Do this only when the owner asks for a release.
   - `images.rs`, `files.rs`: picture thumbnails and video stills;
     opening, saving, attaching, clipboard, notifications
   - `audio.rs`: voice messages and other sound: fetching them ahead,
-    their length, and playing one in place with a player that opens no
-    window (`mpv`, `ffplay`, `afplay`)
+    their length, playing one in place with a player that opens no
+    window (`mpv`, `ffplay`, `afplay`), and recording one with `ffmpeg`
+  - `cards.rs`: contact cards and shared locations: reading the vCard
+    each arrives as
+  - `later.rs`: sending later: reading a time as someone types it, and
+    the server's list of what is waiting
+  - `export.rs`: a conversation written out as Markdown
   - `config.rs`: server details and the settings file
   - `setup.rs`: `fizz setup`, which asks for the server details (password
     shown as dots), tests them and saves them
