@@ -3,7 +3,7 @@
 Newest first. Press `w` in the app to read this there, or run
 `fizz changes`.
 
-## Unreleased
+## 0.10.0 — 2026-12-21
 
 - **Record a voice message.** Press `Ctrl+T` while writing and talk;
   `Enter` stops and attaches it, `Esc` throws it away, and `Enter` again
