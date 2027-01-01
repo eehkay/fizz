@@ -3,7 +3,7 @@
 Newest first. Press `w` in the app to read this there, or run
 `fizz changes`.
 
-## Unreleased
+## 0.11.0 — 2027-01-01
 
 - **Send from the command line.** `fizz send +15550100001 "On my way"`
   sends one message to a phone number or email address without opening
