@@ -297,6 +297,12 @@ fizz config    # open the settings file in your $EDITOR
 fizz update    # install the newest version (--check only looks)
 fizz changes   # what's new in each version (--since 0.7.0 for what came after one)
 fizz storage   # what Fizz keeps on disk, against each store's limit
+fizz contacts maya              # find contacts by name: first name, last name, addresses
+fizz contacts maya --json       # the same, as a list for scripts
+fizz send +15550100001 "Hi"     # send one message without opening the app (or pipe the text in)
+fizz send +15550100001 "Hi" --file photo.jpg    # with a picture or file (--file again for more)
+fizz send +15550100001 "Hi" --at "tomorrow 9am" # send later; the Mac sends it
+fizz send +15550100001 "Hi" --dry-run           # say what would happen, send nothing
 fizz index     # the messages stored for search and for opening at once ("fizz index delete" removes them)
 fizz widget    # put Fizz in the Omarchy bar ("install", or "remove")
 fizz --demo    # made-up conversations, no server needed

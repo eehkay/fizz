@@ -6,6 +6,7 @@ mod audio;
 mod bridge;
 mod cards;
 mod changes;
+mod cli;
 mod codes;
 mod config;
 mod demo;
@@ -65,6 +66,12 @@ Usage:
                   opening conversations at once (add: delete, to remove
                   them all and turn word search off)
   fizz sound      Play the notification sound
+  fizz contacts   Find contacts by name: fizz contacts maya (--json for
+                  a list a script can read)
+  fizz send       Send one message without opening the app:
+                  fizz send +15550100001 \"On my way\"
+                  (--file to attach, --at \"tomorrow 9am\" to send later,
+                  --dry-run to see what would happen and send nothing)
   fizz widget     Put Fizz in the Omarchy bar (install, or remove)
   fizz --demo     Try the interface with made-up conversations
 
@@ -189,6 +196,16 @@ async fn main() -> Result<()> {
             false => Some(config::load()?.context("no server details yet: run `fizz setup` first")?),
         };
         return bridge::run(config).await;
+    }
+    if is("contacts") || is("send") {
+        let config = match has("--demo") {
+            true => None,
+            false => Some(config::load()?.context("no server details yet: run `fizz setup` first")?),
+        };
+        return match is("send") {
+            true => cli::send(&args, config.as_ref()).await,
+            false => cli::contacts(&args, config.as_ref()).await,
+        };
     }
     if has("--demo") {
         return run(None).await;

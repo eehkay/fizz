@@ -3,6 +3,19 @@
 Newest first. Press `w` in the app to read this there, or run
 `fizz changes`.
 
+## Unreleased
+
+- **Send from the command line.** `fizz send +15550100001 "On my way"`
+  sends one message to a phone number or email address without opening
+  the app; leave the text off to pipe it in. `fizz contacts maya` finds
+  the people to send to: first name, last name and addresses, separated
+  by tabs, or a list for scripts with `--json`. `--file photo.jpg`
+  attaches a picture or file, `--at "tomorrow 9am"` sends later (text
+  only, into a conversation you already have), and `--dry-run` looks the
+  person up and says what would happen, iMessage or SMS, without sending.
+  Add `--demo` to either command to try it with made-up people; nothing
+  is sent.
+
 ## 0.10.0 — 2026-12-21
 
 - **Record a voice message.** Press `Ctrl+T` while writing and talk;

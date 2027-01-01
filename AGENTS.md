@@ -79,6 +79,12 @@ update banner. Do this only when the owner asks for a release.
 - **Never send a message to test something.** Sending reaches real people
   from the user's own number. The same goes for starting a conversation or
   sending a file. Only do it when the user asks for that specific send.
+- **`fizz send` is sending too.** It sends one message from the command
+  line, and with `--at` leaves one with the server to go later. Only ever
+  try it as `fizz send --demo`, which prints the message and sends
+  nothing; `--dry-run` sends nothing either, but asks the real server
+  who the person is. `fizz contacts` prints the user's contacts: use
+  `fizz contacts --demo` unless the user asks for a lookup.
 - **Scheduling is sending.** `Ctrl+L` leaves a message with the server to
   go out later, from the user's own number. Never schedule one to test
   something, on the real server or with `curl`; the demo keeps its own
@@ -144,6 +150,8 @@ update banner. Do this only when the owner asks for a release.
     JSON for the bar widget; the format is at the top of the file
   - `widget.rs`: `fizz widget`, which installs the Omarchy bar widget kept
     in `contrib/omarchy-widget` (built into the binary)
+  - `cli.rs`: `fizz contacts` and `fizz send`, a lookup and one message
+    without the interface
   - `ui.rs`: drawing only
   - `api.rs`: the BlueBubbles REST calls
   - `live.rs`: live updates (socket.io) plus a catch-up poll
